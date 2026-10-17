@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
 WIKI_ROOT = ROOT / "wiki"
+HIDDEN_FOLDERS = {"templates"}  # page shapes for agents; not browsed
 
 
 def parse_frontmatter(text: str) -> dict[str, str]:
@@ -41,6 +42,8 @@ def page_records() -> list[dict[str, str]]:
     records: list[dict[str, str]] = []
     for path in sorted(WIKI_ROOT.rglob("*.md")):
         rel = path.relative_to(WIKI_ROOT).as_posix()
+        if rel.split("/", 1)[0] in HIDDEN_FOLDERS:
+            continue
         text = path.read_text(encoding="utf-8")
         metadata = parse_frontmatter(text)
         records.append(
@@ -101,7 +104,7 @@ APP_HTML = r"""<!doctype html>
     .shell {
       min-height: 100vh;
       display: grid;
-      grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
+      grid-template-columns: minmax(300px, 370px) minmax(0, 1fr);
     }
 
     aside {
@@ -109,9 +112,10 @@ APP_HTML = r"""<!doctype html>
       top: 0;
       height: 100vh;
       overflow: auto;
-      padding: 22px;
+      padding: 24px 18px 40px;
       border-right: 1px solid var(--line);
       background: #fbfcfa;
+      scrollbar-width: thin;
     }
 
     main {
@@ -129,8 +133,8 @@ APP_HTML = r"""<!doctype html>
 
     .brand h1 {
       margin: 0;
-      font-size: 1.1rem;
-      font-weight: 760;
+      font-size: 1.45rem;
+      font-weight: 780;
       letter-spacing: 0;
     }
 
@@ -151,31 +155,156 @@ APP_HTML = r"""<!doctype html>
       color: var(--ink);
       padding: 10px 12px;
       font: inherit;
-      margin-bottom: 20px;
+      font-size: 1rem;
+      margin-bottom: 12px;
     }
 
-    .group-title {
-      margin: 18px 0 7px;
+    .nav-tools {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .nav-tools button {
+      flex: 1;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      color: var(--muted);
+      padding: 7px 10px;
+      font: inherit;
+      font-size: 0.86rem;
+      cursor: pointer;
+    }
+
+    .nav-tools button:hover {
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .folder {
+      margin: 3px 0;
+    }
+
+    .folder > summary {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 10px;
+      border-radius: 9px;
+      cursor: pointer;
+      list-style: none;
       color: var(--accent-2);
-      font-size: 0.74rem;
-      text-transform: uppercase;
+      font-size: 0.88rem;
       font-weight: 760;
+      text-transform: uppercase;
       letter-spacing: 0.06em;
+      user-select: none;
+    }
+
+    #nav > .folder > summary {
+      font-size: 1rem;
+      padding: 11px 10px;
+    }
+
+    .folder > summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .folder > summary::before {
+      content: "\25B8";
+      color: var(--accent-2);
+      font-size: 0.95rem;
+      width: 0.95rem;
+      transition: transform 0.12s ease;
+    }
+
+    .folder[open] > summary::before {
+      transform: rotate(90deg);
+    }
+
+    .folder > summary:hover {
+      background: #edf2ee;
+    }
+
+    .folder-name {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .folder-count {
+      margin-left: auto;
+      min-width: 1.7rem;
+      text-align: center;
+      padding: 1px 8px;
+      border-radius: 999px;
+      background: #eef3ef;
+      color: var(--muted);
+      font-size: 0.8rem;
+      font-weight: 600;
+      letter-spacing: 0;
+    }
+
+    .folder-body {
+      margin: 2px 0 6px 20px;
+      padding-left: 10px;
+      border-left: 2px solid var(--line);
+    }
+
+    .nav-root {
+      margin-bottom: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .nav-root .nav-link {
+      font-size: 1.05rem;
+      font-weight: 600;
+    }
+
+    .crumbs {
+      max-width: 980px;
+      margin: 0 auto 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    .crumbs .sep {
+      opacity: 0.5;
+    }
+
+    .crumbs .here {
+      color: var(--ink);
+      font-weight: 650;
     }
 
     .nav-link {
       display: block;
-      padding: 8px 9px;
-      border-radius: 7px;
+      padding: 8px 10px;
+      margin: 1px 0;
+      border-radius: 8px;
+      border-left: 3px solid transparent;
       color: var(--ink);
       text-decoration: none;
-      font-size: 0.93rem;
+      font-size: 0.98rem;
+      line-height: 1.35;
     }
 
     .nav-link:hover,
     .nav-link.active {
       background: #edf2ee;
       color: var(--accent);
+    }
+
+    .nav-link.active {
+      border-left-color: var(--accent);
+      font-weight: 650;
     }
 
     .page-meta {
@@ -231,6 +360,11 @@ APP_HTML = r"""<!doctype html>
       padding-left: 1.3rem;
     }
 
+    li.task {
+      list-style: none;
+      margin-left: -1.3rem;
+    }
+
     code {
       background: var(--code);
       padding: 0.12rem 0.32rem;
@@ -250,6 +384,24 @@ APP_HTML = r"""<!doctype html>
       background: transparent;
       padding: 0;
       color: inherit;
+    }
+
+    blockquote {
+      margin: 14px 0;
+      padding: 8px 16px;
+      border-left: 4px solid var(--accent);
+      background: var(--code);
+      border-radius: 0 8px 8px 0;
+    }
+
+    blockquote p {
+      margin: 8px 0;
+    }
+
+    hr {
+      border: 0;
+      border-top: 1px solid var(--line);
+      margin: 28px 0;
     }
 
     table {
@@ -308,9 +460,14 @@ APP_HTML = r"""<!doctype html>
         <span id="page-count" class="pill">0 pages</span>
       </div>
       <input id="search" class="search" type="search" placeholder="Search pages">
+      <div class="nav-tools">
+        <button id="expand-all" type="button">Expand all</button>
+        <button id="collapse-all" type="button">Collapse all</button>
+      </div>
       <nav id="nav"></nav>
     </aside>
     <main>
+      <div id="crumbs" class="crumbs"></div>
       <div id="status" class="status"></div>
       <article id="content"></article>
     </main>
@@ -327,8 +484,11 @@ APP_HTML = r"""<!doctype html>
     const status = document.getElementById("status");
     const search = document.getElementById("search");
     const pageCount = document.getElementById("page-count");
+    const crumbs = document.getElementById("crumbs");
 
-    const groupOrder = ["meta", "source", "topic", "entity", "query"];
+    const rootOrder = ["index.md", "README.md", "health.md", "open-questions.md", "log.md"];
+    const folderOrder = ["companies", "topics", "tech", "reports", "queries", "sources", "entities"];
+    const openFolders = new Set();
 
     function escapeHtml(value) {
       return value
@@ -349,10 +509,6 @@ APP_HTML = r"""<!doctype html>
       }
     }
 
-    function titleCase(value) {
-      return value.charAt(0).toUpperCase() + value.slice(1);
-    }
-
     function resolveMarkdownLink(href) {
       if (/^[a-z]+:/i.test(href) || href.startsWith("#")) {
         return href;
@@ -370,6 +526,7 @@ APP_HTML = r"""<!doctype html>
       let output = escapeHtml(value);
       output = output.replace(/`([^`]+)`/g, "<code>$1</code>");
       output = output.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      output = output.replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?![*\w])/g, "$1<em>$2</em>");
       output = output.replace(/\[\[([^\]]+)\]\]/g, (_match, label) => {
         return `<span class="wiki-link">${escapeHtml(label)}</span>`;
       });
@@ -462,6 +619,30 @@ APP_HTML = r"""<!doctype html>
           continue;
         }
 
+        if (/^-{3,}\s*$/.test(line)) {
+          closeList();
+          html.push("<hr>");
+          continue;
+        }
+
+        if (/^>/.test(line)) {
+          closeList();
+          const paragraphs = [[]];
+          while (i < lines.length && /^>/.test(lines[i])) {
+            const text = lines[i].replace(/^>\s?/, "");
+            if (text.trim()) {
+              paragraphs[paragraphs.length - 1].push(text.trim());
+            } else if (paragraphs[paragraphs.length - 1].length) {
+              paragraphs.push([]);
+            }
+            i += 1;
+          }
+          i -= 1;
+          const inner = paragraphs.filter((p) => p.length).map((p) => `<p>${inlineMarkdown(p.join(" "))}</p>`).join("");
+          html.push(`<blockquote>${inner}</blockquote>`);
+          continue;
+        }
+
         const heading = line.match(/^(#{1,6})\s+(.+)$/);
         if (heading) {
           closeList();
@@ -477,7 +658,13 @@ APP_HTML = r"""<!doctype html>
             html.push("<ul>");
             listType = "ul";
           }
-          html.push(`<li>${inlineMarkdown(unordered[1])}</li>`);
+          const task = unordered[1].match(/^\[([ xX])\]\s+(.+)$/);
+          if (task) {
+            const checked = task[1] === " " ? "" : " checked";
+            html.push(`<li class="task"><input type="checkbox" disabled${checked}> ${inlineMarkdown(task[2])}</li>`);
+          } else {
+            html.push(`<li>${inlineMarkdown(unordered[1])}</li>`);
+          }
           continue;
         }
 
@@ -503,20 +690,95 @@ APP_HTML = r"""<!doctype html>
       return html.join("\n");
     }
 
-    function groupPages(items) {
-      const groups = new Map();
+    function buildTree(items) {
+      const root = { folders: new Map(), pages: [] };
       for (const page of items) {
-        const type = page.type || "other";
-        if (!groups.has(type)) {
-          groups.set(type, []);
+        const parts = page.path.split("/");
+        let node = root;
+        for (const part of parts.slice(0, -1)) {
+          if (!node.folders.has(part)) {
+            node.folders.set(part, { folders: new Map(), pages: [] });
+          }
+          node = node.folders.get(part);
         }
-        groups.get(type).push(page);
+        node.pages.push(page);
       }
-      return [...groups.entries()].sort((a, b) => {
-        const ai = groupOrder.indexOf(a[0]);
-        const bi = groupOrder.indexOf(b[0]);
+      return root;
+    }
+
+    function countPages(node) {
+      let total = node.pages.length;
+      for (const child of node.folders.values()) {
+        total += countPages(child);
+      }
+      return total;
+    }
+
+    function pageRank(page) {
+      const name = page.path.split("/").pop();
+      if (name === "overview.md") {
+        return -1;
+      }
+      const rootIndex = rootOrder.indexOf(page.path);
+      return rootIndex === -1 ? 99 : rootIndex;
+    }
+
+    function renderLinks(pages) {
+      return [...pages].sort((a, b) => pageRank(a) - pageRank(b) || a.title.localeCompare(b.title)).map((page) => {
+        const active = page.path === currentPath ? " active" : "";
+        return `<a class="nav-link${active}" href="#${page.path}">${escapeHtml(page.title)}</a>`;
+      }).join("");
+    }
+
+    function renderFolders(node, prefix, forceOpen) {
+      const entries = [...node.folders.entries()].sort((a, b) => {
+        const ai = prefix ? -1 : folderOrder.indexOf(a[0]);
+        const bi = prefix ? -1 : folderOrder.indexOf(b[0]);
         return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi) || a[0].localeCompare(b[0]);
       });
+      return entries.map(([name, child]) => {
+        const path = prefix ? `${prefix}/${name}` : name;
+        const open = forceOpen || openFolders.has(path) ? " open" : "";
+        return `<details class="folder" data-folder="${escapeHtml(path)}"${open}>` +
+          `<summary><span class="folder-name">${escapeHtml(folderLabel(name))}</span>` +
+          `<span class="folder-count">${countPages(child)}</span></summary>` +
+          `<div class="folder-body">${renderFolders(child, path, forceOpen)}${renderLinks(child.pages)}</div>` +
+          `</details>`;
+      }).join("");
+    }
+
+    function folderLabel(name) {
+      return name.split("-").map((word) => {
+        return word.length <= 3 ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1);
+      }).join(" ");
+    }
+
+    function renderCrumbs() {
+      const record = pages.find((page) => page.path === currentPath);
+      const folders = currentPath.split("/").slice(0, -1);
+      const parts = folders.map((name) => `<span>${escapeHtml(folderLabel(name))}</span>`);
+      const title = record ? record.title : currentPath;
+      parts.push(`<span class="here">${escapeHtml(title)}</span>`);
+      const status = record && record.status ? `<span class="pill">${escapeHtml(record.status)}</span>` : "";
+      crumbs.innerHTML = parts.join('<span class="sep">/</span>') + status;
+    }
+
+    function allFolderPaths() {
+      const paths = new Set();
+      for (const page of pages) {
+        const parts = page.path.split("/").slice(0, -1);
+        for (let i = 1; i <= parts.length; i += 1) {
+          paths.add(parts.slice(0, i).join("/"));
+        }
+      }
+      return paths;
+    }
+
+    function revealCurrentPage() {
+      const parts = currentPath.split("/").slice(0, -1);
+      for (let i = 1; i <= parts.length; i += 1) {
+        openFolders.add(parts.slice(0, i).join("/"));
+      }
     }
 
     function renderNav() {
@@ -524,15 +786,22 @@ APP_HTML = r"""<!doctype html>
       const filtered = pages.filter((page) => {
         return !term || page.title.toLowerCase().includes(term) || page.path.toLowerCase().includes(term);
       });
-      nav.innerHTML = groupPages(filtered).map(([type, items]) => {
-        const links = items.map((page) => {
-          const active = page.path === currentPath ? " active" : "";
-          return `<a class="nav-link${active}" href="#${page.path}">${escapeHtml(page.title)}</a>`;
-        }).join("");
-        return `<div class="group-title">${titleCase(type)}</div>${links}`;
-      }).join("");
+      const tree = buildTree(filtered);
+      nav.innerHTML = `<div class="nav-root">${renderLinks(tree.pages)}</div>` + renderFolders(tree, "", Boolean(term));
       pageCount.textContent = `${pages.length} page${pages.length === 1 ? "" : "s"}`;
     }
+
+    nav.addEventListener("toggle", (event) => {
+      const folder = event.target;
+      if (search.value.trim() || !folder.dataset || !folder.dataset.folder) {
+        return;
+      }
+      if (folder.open) {
+        openFolders.add(folder.dataset.folder);
+      } else {
+        openFolders.delete(folder.dataset.folder);
+      }
+    }, true);
 
     async function renderMermaid() {
       const nodes = content.querySelectorAll(".mermaid");
@@ -579,8 +848,9 @@ APP_HTML = r"""<!doctype html>
     }
 
     async function loadPage(path) {
-      currentPath = path || "index.md";
+      currentPath = (path || "index.md").replace(/^\/+/, "");
       status.textContent = "";
+      revealCurrentPage();
       renderNav();
       const response = await fetch(`/api/page?path=${encodeURIComponent(currentPath)}`);
       if (!response.ok) {
@@ -589,6 +859,7 @@ APP_HTML = r"""<!doctype html>
       }
       const markdown = await response.text();
       content.innerHTML = renderMarkdown(markdown);
+      renderCrumbs();
       await renderMermaid();
       renderNav();
     }
@@ -597,6 +868,16 @@ APP_HTML = r"""<!doctype html>
       const response = await fetch("/api/pages");
       pages = await response.json();
       search.addEventListener("input", renderNav);
+      document.getElementById("expand-all").addEventListener("click", () => {
+        for (const path of allFolderPaths()) {
+          openFolders.add(path);
+        }
+        renderNav();
+      });
+      document.getElementById("collapse-all").addEventListener("click", () => {
+        openFolders.clear();
+        renderNav();
+      });
       window.addEventListener("hashchange", () => loadPage(location.hash.slice(1) || "index.md"));
       renderNav();
       await loadPage(location.hash.slice(1) || "index.md");

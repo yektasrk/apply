@@ -150,8 +150,8 @@ scope for v1 (needs currency normalization); leave a placeholder if the user ask
 4. **Write the page (agent-authored prose).** Read `coverage.json` before writing
    the Coverage section: state rows read from each sheet and any duplicates
    dropped, so no number reads as more complete than it is. Create/overwrite
-   `wiki/queries/job-market-fit-report.md` with AGENTS.md frontmatter
-   (`type: query`), a `## Summary` you write from the aggregates, the rendered
+   `wiki/reports/job-market-fit-report.md` with AGENTS.md frontmatter
+   (`type: report`), a `## Summary` you write from the aggregates, the rendered
    charts, and a `## Learning Backlog` narrative that turns the top gaps into
    concrete "learn X because N roles needed it" guidance. Distinguish structural
    blockers (can't fix) from fixable ones.
@@ -167,7 +167,7 @@ scope for v1 (needs currency normalization); leave a placeholder if the user ask
    Add a `## Coverage` note: rows triaged vs total, reasoned vs unreasoned, tabs
    skipped, the `month_basis` split, and any month or market too thin to read —
    so no number reads as more complete than it is.
-5. **Wire into the wiki.** Update `wiki/index.md` (Queries section) and append a
+5. **Wire into the wiki.** Update `wiki/index.md` (Reports section) and append a
    `wiki/log.md` entry `## [YYYY-MM-DD] query | Job-Market Fit Report`.
 6. **Validate (mechanical).** Confirm the page has valid frontmatter, every Mermaid
    block opens and closes, chart numbers sum to the reasoned-row totals from

@@ -33,6 +33,6 @@ Prefer concise answers with:
 
 If the answer creates durable synthesis, ask whether to file it unless the user explicitly requested a wiki update. When filing:
 
-- Store a new durable answer in `wiki/queries/` or merge it into the most relevant `wiki/topics/` page.
+- Store a new durable answer in `wiki/queries/` (or the company's `wiki/companies/<company>/` folder, or `wiki/reports/` for an aggregate analysis) or merge it into the most relevant `wiki/topics/` page.
 - Update `wiki/index.md`.
 - Append a `wiki/log.md` entry of type `query`, using the canonical log format defined in `AGENTS.md`.

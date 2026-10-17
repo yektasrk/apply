@@ -15,8 +15,8 @@ Integrate new information into the wiki as compiled knowledge. Do not merely sum
 2. Identify the source path, URL, pasted text, or query answer to file.
 3. Prefer one source per ingest unless the user requests a batch.
 4. Read `wiki/index.md` and search `wiki/` with `rg` for related pages before writing.
-5. Create or update a `wiki/sources/` page with summary, metadata, key claims, evidence, links, and open questions.
-6. Update or create affected `wiki/entities/` and `wiki/topics/` pages. Integrate claims into the existing synthesis.
+5. Create or update a `wiki/sources/` page (or `wiki/companies/<company>/` for a single-company source) with summary, metadata, key claims, evidence, links, and open questions.
+6. Update or create affected `wiki/entities/`, `wiki/topics/` and `wiki/tech/` pages (`tech` holds practice and drill material named by skill, not synthesis), and, when the source is about one company, put the source page in `wiki/companies/<company>/` and update that folder's `overview.md` and prep pages. Integrate claims into the existing synthesis.
 7. Mark contradictions, superseded claims, and uncertain claims where they belong.
 8. Add Obsidian-style wikilinks for important wiki concepts and entities.
 9. Update `wiki/index.md` with new or changed pages.
