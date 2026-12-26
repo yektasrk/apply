@@ -106,8 +106,8 @@ def fetch_details(client: LinkedIn, url: str, *, manual: bool = False) -> dict:
     return result
 
 
-def search_cards(term: str, hours: int) -> tuple[list[dict], str, float | None]:
-    """Bound actual pages and retain Retry-After, which scrape_jobs discards."""
+def search_cards(term: str, hours: int, offset: int = 0) -> tuple[list[dict], str, float | None, int | None]:
+    """Return cards, error, Retry-After and the next offset if the batch was full."""
     rows = {}
     error = ""
     with detail_client() as client:
@@ -115,23 +115,24 @@ def search_cards(term: str, hours: int) -> tuple[list[dict], str, float | None]:
             search_term=term, location=config.LOCATION, hours_old=hours, distance=50,
             fetch_description=False,
         )
-        params = client._search_params()
+        params = {**client._search_params(), "sortBy": "DD"}
         for page in range(config.LINKEDIN_MAX_PAGES):
             if page:
                 time.sleep(5)
+            start = offset + page * jobs_per_page
             try:
                 response = client.session.get(
                     f"{client.base_url}/jobs-guest/jobs/api/seeMoreJobPostings/search",
-                    params={**params, "start": page * jobs_per_page},
+                    params={**params, "start": start},
                 )
                 if response.status_code != 200:
                     return list(rows.values()), f"HTTP {response.status_code}", retry_after_seconds(
                         response.headers.get("Retry-After")
-                    )
+                    ), None
                 cards = BeautifulSoup(response.text, "html.parser").select(".base-search-card")
                 if not cards and response.text.strip() != empty_page:
-                    return list(rows.values()), "Unexpected search page", None
-                for card in cards:
+                    return list(rows.values()), "Unexpected search page", None, None
+                for index, card in enumerate(cards, 1):
                     posting = card.get("data-entity-urn", "").split(":")[-1]
                     if not posting.isdigit():
                         error = "Missing posting ID"
@@ -143,9 +144,10 @@ def search_cards(term: str, hours: int) -> tuple[list[dict], str, float | None]:
                     except (ValueError, KeyError, TypeError, AttributeError) as exc:
                         error = f"Unreadable card: {exc}"
                     if len(rows) >= config.RESULTS_WANTED:
-                        return list(rows.values()), error, None
+                        more = index < len(cards) or len(cards) >= jobs_per_page
+                        return list(rows.values()), error, None, start + index if more else None
                 if len(cards) < jobs_per_page:
-                    break
+                    return list(rows.values()), error, None, None
             except Exception as exc:
-                return list(rows.values()), str(exc) or type(exc).__name__, None
-    return list(rows.values()), error, None
+                return list(rows.values()), str(exc) or type(exc).__name__, None, None
+    return list(rows.values()), error, None, offset + config.LINKEDIN_MAX_PAGES * jobs_per_page

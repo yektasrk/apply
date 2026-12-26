@@ -45,32 +45,38 @@ JobSpy 1.5.0 parses listing cards and details. The adapter in
 `job_finder/linkedin_client.py` controls pagination so it can stop on the first
 429 and read Retry-After. Run the parser tests before upgrading JobSpy.
 
-- Each country uses one Boolean OR query by default. Set
-  `LINKEDIN_COMBINE_TERMS=false` for separate queries with independent timestamps.
-  Each query stops at `LINKEDIN_MAX_PAGES` (2 by default) or `RESULTS_WANTED`,
-  whichever comes first. Combined ranking and page limits can miss postings.
-- The first search looks back `HOURS_OLD` (36 hours). Later searches cover time
-  since the last successful search plus 15 minutes, rounded up to whole hours
-  and capped at that same maximum. Partial results are kept. Failed or partial
-  searches do not advance their timestamps. A sheet write must succeed first.
-- Discovery deduplicates by posting ID against both live and archived URLs,
-  writes new cards, and sends Telegram alerts before opening job pages.
-- Live LinkedIn rows with blank descriptions serve as the retry queue, including
-  existing rows. Untriaged jobs must match the core roles in `fit.py`. Suitable
-  jobs also qualify. Title exclusions, application evidence and closed, applied
-  or rejected rows are skipped. The worker rechecks URLs and fills only empty
-  detail fields. A failed lookup stays queued without a second alert.
-- `FETCH_DESCRIPTION=false` disables enrichment. Otherwise up to
-  `LINKEDIN_DETAILS_PER_RUN` (4) requests are shared between the two countries.
-  The daily allowance starts at 40 attempts across both countries. After
-  throttling it halves at the next UTC day boundary (minimum 10). A day with
-  detail attempts and no throttling restores 10, up to 40.
-- A 429, 403 or 999 during discovery or enrichment pauses both countries for
-  at least one hour, honoring longer Retry-After values. The workflow summary
-  reports search outcomes, detail counts and pauses. A hidden tab named
-  `_linkedin_state` in the live spreadsheet holds checkpoints, the daily
-  allowance, queue cursors and cooldown. Keep it intact. Avoid concurrent local
-  runs against the same sheet. Manual single-URL imports are independent.
+- Frequent discovery combines titles in one Boolean OR search per country.
+  Set `LINKEDIN_COMBINE_TERMS=false` for separate queries. The first run
+  covers `HOURS_OLD` (36 hours). Later searches cover time since the last
+  successful search plus 15 minutes, rounded up to whole hours and capped at
+  the same maximum. Newest results come first. The per-query batch ends at
+  `LINKEDIN_MAX_PAGES` (2) or `RESULTS_WANTED`, whichever comes first.
+- A separate daily pass searches each title individually over at least the
+  previous 24 hours. Each maintenance run takes one due title per country,
+  prioritizing the least recently attempted. Full batches preserve the next
+  offset and lower time boundary. Failed or partial batches keep their place.
+  A completed title becomes due again 24 hours after that pass began. Ranking,
+  moving pages, source limits and long outages can still cause omissions.
+- Both paths deduplicate posting IDs against live and archived URLs, keep
+  partial results, and send Telegram alerts only for new rows. Search progress
+  advances after successful writes. The hidden live tab `_linkedin_state`
+  stores search checkpoints, page offsets, retry times and the shared budget.
+  Avoid concurrent local writers against the same sheet.
+- The independent description worker reads live LinkedIn rows with blank
+  descriptions, including every untriaged title and both suitable statuses.
+  It processes older entries first. Failed lookups rejoin after six hours or
+  the server cooldown. The worker rechecks URLs, status and application
+  evidence before filling empty fields. It needs no Telegram or archive access.
+- Up to `LINKEDIN_DETAILS_PER_RUN` (4) dedicated requests are shared between
+  countries. The daily budget starts at 40, halves after throttling at the next
+  UTC day boundary (minimum 10), and recovers by 10 after a clean day with
+  attempts. Discovery and enrichment pause both countries on 429, 403 or 999
+  for at least an hour and honor a longer Retry-After.
+- Rolling availability can reuse a matching LinkedIn page or a single
+  employer JobPosting record to fill missing text without another request.
+  The career-page workflow also backfills matching employer URLs when text
+  becomes available. `FETCH_DESCRIPTION=false` disables these backfills and
+  the dedicated worker. Existing descriptions are preserved.
 
 ### Google Sheets
 
@@ -97,6 +103,8 @@ ID.
 
 ```bash
 python -m job_finder.main --country germany
+python -m job_finder.main --country all --mode supplement
+python -m job_finder.main --country all --mode details
 python -m job_finder.add_job --country denmark https://www.linkedin.com/jobs/view/1234567890
 python -m job_finder.check_availability --dry-run
 python -m job_finder.check_availability --country denmark
@@ -107,12 +115,11 @@ The availability checker scans configured country tabs by default; `--tab`,
 a row `Closed` on a recognized closed-posting signal, and flushes pending writes
 every `--write-batch-size` rows (default 100).
 
-**Only rows marked `Suitable` or `⭐ Ultra Suitable` are checked**, because `job_status` has no separate
-availability field — writing `Closed` overwrites whatever verdict was there, and
-those are the only ones worth replacing that way. A row is also skipped when
-its status is `Applied` or when `application_result` or `applied_at` is nonblank,
-so a real outcome is never buried under an availability result. Both protections
-hold under `--force`, which otherwise widens the scan to every row.
+Untriaged, `Suitable` and `⭐ Ultra Suitable` rows are checked. Confirmed
+closures replace their status with `Closed`. Rejected and terminal rows are
+excluded by default. Even with `--force`, applied rows and rows with an
+`application_result` or `applied_at` value remain protected. The checker
+re-reads each row before writing to avoid overwriting concurrent edits.
 
 Tests need the optional runner:
 
@@ -166,9 +173,8 @@ then deletes them from the live sheet. It is safe to repeat: a row whose
 
 `--purge-closed` deletes `Closed` rows outright and requires an explicit
 `--one-time-migration` flag. It exists for the backlog that accumulated while
-the availability checker still overwrote every status. Now that the checker only
-touches `Suitable` rows, a `Closed` row is a job you wanted and are keeping —
-running this again would delete exactly those.
+the availability checker still overwrote every status. A `Closed` row may have been suitable or awaiting review.
+Running the purge again would delete those records.
 
 Both operations skip rows carrying an application, nothing is deleted until the
 archive append has been verified by read-back, and deletes run bottom-up in
@@ -274,25 +280,26 @@ so the filter decision stays visible.
 
 ## GitHub Actions
 
-`.github/workflows/scrape-countries.yml` schedules discovery for both the
-Netherlands and Germany at minutes 08 and 38 of every UTC hour. It runs the
-countries sequentially and alternates the first country. GitHub may delay
-scheduled runs. Scheduled discovery defers when an earlier workflow is active
-to protect pending manual or daily checks. Scheduled starts less than 15 minutes apart are
-coalesced to avoid bursts after a long check. Availability checks run separately at 00:00 UTC for the
-Netherlands and 02:00 UTC for Germany. Manual runs check the selected country
-after discovery. Select `check_only` for one country to skip discovery and
-Telegram, or select `all` for the same discovery run as the half-hour schedule.
-Use `python -m job_finder.main --country all` for both countries locally.
+`.github/workflows/scrape-countries.yml` runs both the Netherlands and
+Germany sequentially. Each worker alternates which country goes first.
 
-The scheduled checker shares the LinkedIn cooldown and defers LinkedIn on
-the first 429. It continues checking other hosts with exponential backoff,
-honoring Retry-After. Three 429s per other host or a 30-minute cumulative wait
-budget defer work to a later run. Actions caches deferred URL hashes and
-host deadlines. On eviction the next run checks eligible rows in sheet order.
-Coverage is active plus closed divided by all eligible rows, including deferred
-rows. Below 80% the run emits a warning. Attempts include retries, while
-attempted rows count each row once. Failed rows had inconclusive responses.
+| Minutes of each UTC hour | Work |
+|---|---|
+| 08 and 38 | Frequent discovery |
+| 23 and 53 | Description queue, due individual searches and rolling availability |
+
+Maintenance steps run independently even if a preceding step fails. GitHub may
+delay runs. Scheduled work defers when an earlier run is active. Manual runs
+perform discovery, enrichment and availability for the selected country or
+`all`. Select `check_only` to run only availability.
+
+Scheduled checks take up to six due rows per country per batch, oldest deadline
+first. Active URLs become due again after 24 hours. Inconclusive results retry
+after at least an hour. On a LinkedIn 429 the checker shares the cooldown and
+continues with other hosts. Rolling checks defer blocked hosts without sleeping
+through the next schedule. Actions caches URL hashes and deadlines, so an
+eviction may cause earlier rechecks. Summaries show batch coverage, backlog,
+and descriptions filled. Coverage below 80% of the batch raises a warning.
 
 `.github/workflows/career-pages.yml` runs [Career Pages](#career-pages) at
 minute 15 of every fourth hour (UTC). A manual run takes optional `dry_run` and
@@ -300,10 +307,10 @@ minute 15 of every fourth hour (UTC). A manual run takes optional `dry_run` and
 
 Required secrets: `GOOGLE_SERVICE_ACCOUNT_JSON` (the full JSON key content,
 written to `service_account.json` at runtime), `GOOGLE_SHEET_NAME`,
-`GOOGLE_SHEET_ID`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_ID`.
+`GOOGLE_SHEET_ID`, `GOOGLE_ARCHIVE_SHEET_ID`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_ID`.
 
 Optional variables tune the availability check: `AVAILABILITY_CHECK_LIMIT` caps
-rows checked per run, `AVAILABILITY_CHECK_SLEEP` sets the delay between URL
+rows checked per manual run, `AVAILABILITY_CHECK_SLEEP` sets the delay between URL
 checks (workflow default 3s), `AVAILABILITY_RATE_LIMIT_COOLDOWN` overrides the
 per-host cooldown after HTTP 429 (default 300s), and
 `AVAILABILITY_WRITE_BATCH_SIZE` sets the write checkpoint size (default 100).

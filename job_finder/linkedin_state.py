@@ -26,6 +26,11 @@ class State:
     throttled: bool = False
     cursors: dict[str, str] = field(default_factory=dict)
     next_country: str = ""
+    next_details_country: str = ""
+    next_supplement_country: str = ""
+    # Per country/query. Keep progress separate from the frequent OR search.
+    sweeps: dict[str, dict] = field(default_factory=dict)
+    retry_details: dict[str, float] = field(default_factory=dict)
     last_scheduled: float = 0
 
     def window(self, key: str, now: float) -> int:

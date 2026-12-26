@@ -3,8 +3,7 @@ name: Scrape Jobs
 on:
   schedule:
     - cron: "8,38 * * * *"  # discover both countries
-    - cron: "0 0 * * *"   # netherlands availability
-    - cron: "0 2 * * *"   # germany availability
+    - cron: "23,53 * * * *"  # independent details, daily backfill and rolling availability
   workflow_dispatch:
     inputs:
       check_only:
@@ -12,7 +11,7 @@ on:
         type: boolean
         default: false
       country:
-        description: Country to scrape (all runs discovery only)
+        description: Country to check or discover (all covers Netherlands and Germany)
         required: true
         default: netherlands
         type: choice
@@ -23,7 +22,7 @@ on:
 
 jobs:
   check-slot:
-    if: github.event.schedule == '8,38 * * * *'
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -31,7 +30,7 @@ jobs:
       free: ${{ steps.check.outputs.free }}
     steps:
       - id: check
-        name: Keep scheduled discovery from replacing a pending check
+        name: Protect existing runs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -40,25 +39,20 @@ jobs:
           if [ "$busy" -eq 0 ]; then
             echo "free=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Discovery deferred because an earlier workflow is still active." >> "$GITHUB_STEP_SUMMARY"
+            echo "Scheduled work deferred because an earlier workflow is still active." >> "$GITHUB_STEP_SUMMARY"
           fi
 
   scrape:
     needs: check-slot
-    if: >-
-      ${{ !cancelled() && (needs.check-slot.outputs.free == 'true' ||
-          (github.event_name == 'workflow_dispatch' && (!inputs.check_only || inputs.country == 'all'))) }}
+    if: ${{ !cancelled() && (needs.check-slot.outputs.free == 'true' || github.event_name == 'workflow_dispatch') }}
     concurrency: linkedin-jobs
     env:
       COUNTRY: ${{ inputs.country || 'all' }}
+      GOOGLE_SERVICE_ACCOUNT_FILE: service_account.json
+      GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: ${{ github.event_name == 'schedule' && 14 || 180 }}
     steps:
-      - name: Validate manual options
-        if: ${{ inputs.check_only && inputs.country == 'all' }}
-        run: |
-          echo "::error::Select a single country for closure checks."
-          exit 1
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -78,60 +72,41 @@ jobs:
           test -n "$GOOGLE_SERVICE_ACCOUNT_JSON"
           printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > service_account.json
 
-      - name: Discover jobs and process queued descriptions
+      - name: Discover new jobs
+        if: github.event.schedule == '8,38 * * * *' || (github.event_name == 'workflow_dispatch' && !inputs.check_only)
         env:
-          GOOGLE_SERVICE_ACCOUNT_FILE: service_account.json
-          GOOGLE_SHEET_NAME: ${{ secrets.GOOGLE_SHEET_NAME }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-          # Dedup reads the archive sheet as well as the live one. Without this
-          # the scrape would re-import every archived job, so job_finder.archive
-          # raises rather than letting the run look successful.
           GOOGLE_ARCHIVE_SHEET_ID: ${{ secrets.GOOGLE_ARCHIVE_SHEET_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-        run: python -m job_finder.main --country "$COUNTRY"
+        run: python -m job_finder.main --country "$COUNTRY" --mode discover
 
-  mark-closed:
-    concurrency: linkedin-jobs
-    needs: scrape
-    if: ${{ !cancelled() && github.event.schedule != '8,38 * * * *' && inputs.country != 'all' }}
-    env:
-      COUNTRY: ${{ inputs.country || (github.event.schedule == '0 2 * * *' && 'germany' || 'netherlands') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
+      - name: Fill queued descriptions oldest first
+        if: ${{ !cancelled() && (github.event.schedule == '23,53 * * * *' || (github.event_name == 'workflow_dispatch' && !inputs.check_only)) }}
+        timeout-minutes: 4
+        run: python -m job_finder.main --country "$COUNTRY" --mode details
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-          cache: pip
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-
-      - name: Write Google service account
+      - name: Resume daily individual searches
+        if: ${{ !cancelled() && github.event.schedule == '23,53 * * * *' }}
+        timeout-minutes: 4
         env:
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-        run: |
-          test -n "$GOOGLE_SERVICE_ACCOUNT_JSON"
-          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > service_account.json
+          GOOGLE_ARCHIVE_SHEET_ID: ${{ secrets.GOOGLE_ARCHIVE_SHEET_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+        run: python -m job_finder.main --country "$COUNTRY" --mode supplement
 
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        if: ${{ !cancelled() && github.event.schedule != '8,38 * * * *' }}
         with:
           path: availability-state.json
-          key: availability-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: availability-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            availability-v2-
             availability-v1-
 
-      - name: Mark closed jobs
+      - name: Check due jobs and mark closures
+        if: ${{ !cancelled() && github.event.schedule != '8,38 * * * *' }}
         shell: bash
         env:
-          GOOGLE_SERVICE_ACCOUNT_FILE: service_account.json
-          GOOGLE_SHEET_NAME: ${{ secrets.GOOGLE_SHEET_NAME }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           AVAILABILITY_CHECK_LIMIT: ${{ vars.AVAILABILITY_CHECK_LIMIT }}
           AVAILABILITY_CHECK_SLEEP: ${{ vars.AVAILABILITY_CHECK_SLEEP }}
           AVAILABILITY_RATE_LIMIT_COOLDOWN: ${{ vars.AVAILABILITY_RATE_LIMIT_COOLDOWN }}
@@ -144,10 +119,18 @@ jobs:
             --sleep "${AVAILABILITY_CHECK_SLEEP:-3}"
             --write-batch-size "${AVAILABILITY_WRITE_BATCH_SIZE:-100}"
           )
-          if [ -n "${AVAILABILITY_CHECK_LIMIT:-}" ]; then
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            args+=(--rolling --limit 6)
+          elif [ -n "${AVAILABILITY_CHECK_LIMIT:-}" ]; then
             args+=(--limit "$AVAILABILITY_CHECK_LIMIT")
           fi
           if [ -n "${AVAILABILITY_RATE_LIMIT_COOLDOWN:-}" ]; then
             args+=(--rate-limit-cooldown "$AVAILABILITY_RATE_LIMIT_COOLDOWN")
           fi
           python -m job_finder.check_availability "${args[@]}"
+
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() && github.event.schedule != '8,38 * * * *' && hashFiles('availability-state.json') != '' }}
+        with:
+          path: availability-state.json
+          key: availability-v2-${{ github.run_id }}-${{ github.run_attempt }}

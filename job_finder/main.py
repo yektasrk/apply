@@ -126,6 +126,8 @@ def report_searches(result: scraper.ScrapeResult) -> None:
     lines = [summary, ""]
     for search in result.searches:
         label = f"{search.term}: {search.status} ({search.count} cards)"
+        if search.offset:
+            label += f" starting at offset {search.offset}"
         if search.error.startswith("HTTP "):
             label += f" {search.error}"
         elif search.capped:
@@ -148,8 +150,10 @@ def report(message: str) -> None:
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--country", required=True, choices=(*config.SEARCH_COUNTRIES, "all"))
+    parser.add_argument("--mode", choices=("discover", "supplement", "details"), default="discover")
     args = parser.parse_args()
-    validate_configs()
+    if args.mode != "details":
+        validate_configs()
     if min(config.HOURS_OLD, config.LINKEDIN_MAX_PAGES, config.RESULTS_WANTED) < 1:
         parser.error("Search hours, pages and result limit must be positive")
     if not config.SEARCH_TERMS or config.LINKEDIN_DETAILS_PER_RUN < 0:
@@ -159,7 +163,7 @@ async def main() -> None:
     book = sheets.get_spreadsheet()
     store, state = linkedin_state.load(book)
     save = partial(linkedin_state.save, store, state)
-    if os.getenv("GITHUB_EVENT_NAME") == "schedule" and not state.paused:
+    if args.mode == "discover" and os.getenv("GITHUB_EVENT_NAME") == "schedule" and not state.paused:
         # Long availability checks can leave several half-hour runs queued.
         now = time.time()
         if now - state.last_scheduled < 15 * 60:
@@ -168,48 +172,56 @@ async def main() -> None:
         state.last_scheduled = now
         save()
     if len(countries) > 1 and not state.paused:
-        if state.next_country in countries:
-            countries.remove(state.next_country)
-            countries.insert(0, state.next_country)
-        state.next_country = countries[1]
+        field = {"discover": "next_country", "supplement": "next_supplement_country",
+                 "details": "next_details_country"}[args.mode]
+        first = getattr(state, field)
+        if first in countries:
+            countries.remove(first)
+            countries.insert(0, first)
+        setattr(state, field, countries[1])
+
     failed = []
-    tabs = {}
-    for country in countries:
+    remaining = config.LINKEDIN_DETAILS_PER_RUN
+    supplement = args.mode == "supplement"
+    for index, country in enumerate(countries):
         if state.paused:
             break
-        if tabs:
-            time.sleep(scraper.REQUEST_GAP)
         configure_country(country)
+        if supplement and not scraper.due_terms(state, time.time()):
+            report(f"{config.LOCATION}: all individual searches up to date.")
+            continue
         ws = book.worksheet(config.GOOGLE_SHEET_TAB)
-        tabs[country] = ws
+        if args.mode == "details":
+            slots = len(countries) - index
+            allowance = (remaining + slots - 1) // slots
+            before = state.used
+            report(scraper.enrich(ws, state, save, allowance))
+            remaining -= max(0, state.used - before)
+            continue
+
+        if index:
+            time.sleep(scraper.REQUEST_GAP)
         known = sheets.get_known_urls(ws)
-        result = scraper.scrape_all_terms(known, state)
+        result = scraper.scrape_all_terms(known, state, supplement=supplement)
         if state.paused:
             save()
         report_searches(result)
         if result.all_failed:
             failed.append(country)
+            if supplement:
+                state.sweeps.update(result.sweeps)
+                save()
             continue
         if not result.jobs.empty:
             written, skipped, jobs = sheets.push_jobs(result.jobs)
             log.info("Written: %d  |  Skipped (dupes): %d", written, skipped)
         state.completed.update(result.checkpoints)
+        state.sweeps.update(result.sweeps)
         save()
         if not result.jobs.empty:
             messages = build_messages(jobs, written)
             if messages:
                 await telegram_bot.send(messages)
-
-    remaining = config.LINKEDIN_DETAILS_PER_RUN
-    for index, (country, ws) in enumerate(tabs.items()):
-        if state.paused:
-            break
-        configure_country(country)
-        slots = len(tabs) - index
-        allowance = (remaining + slots - 1) // slots
-        before = state.used
-        report(scraper.enrich(ws, state, save, allowance))
-        remaining -= max(0, state.used - before)
 
     if state.paused:
         until = datetime.datetime.fromtimestamp(state.cooldown_until, datetime.UTC)

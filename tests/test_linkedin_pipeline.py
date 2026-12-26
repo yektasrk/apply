@@ -223,10 +223,10 @@ def test_both_countries_run_before_details_and_rotate(http, monkeypatch, run):
 def test_enrichment_rechecks_row_and_protects_existing_values(http):
     ws = Mock(title="Germany")
     initial = queued(1, 2, 3, 4, 5)
-    initial[2][1] = "AWS Platform Engineer"
+    initial[2][2] = "Not Suitable"
     initial[3][2] = "Applied"
     initial[4][3] = "manual"
-    initial[5][1] = "Sales Manager"
+    initial[5][2] = "Closed"
     moved = queued(2, 1)
     moved[2][4] = "manual"
     ws.get_all_values.side_effect = [initial, moved]
@@ -326,3 +326,89 @@ def test_delayed_scheduled_runs_do_not_burst(http, monkeypatch, run):
     run.last_scheduled -= 1800
     asyncio.run(main.main())
     assert http.call_count == 4
+
+
+def test_supplement_resumes_full_pages_and_rotates_terms(http, monkeypatch):
+    monkeypatch.setattr(config, "LINKEDIN_COMBINE_TERMS", True)
+    state = State()
+    http.side_effect = [
+        response(cards(*range(10))), response(cards(*range(10, 20))),
+        response(empty_page), response(cards(20, 21)),
+    ]
+    first = scraper.scrape_all_terms(set(), state, supplement=True)
+    assert not state.sweeps and not first.checkpoints
+    state.sweeps.update(first.sweeps)
+    assert state.sweeps["Germany:SRE"]["offset"] == 20
+    second = scraper.scrape_all_terms(set(), state, supplement=True)
+    state.sweeps.update(second.sweeps)
+    third = scraper.scrape_all_terms({URL + "20"}, state, supplement=True)
+    state.sweeps.update(third.sweeps)
+    assert third.jobs.job_url.tolist() == [URL + "21"]
+    assert not scraper.due_terms(state, time.time())
+    tomorrow = time.time() + 86401
+    # Platform finished first. SRE was attempted more recently to finish page 3.
+    assert scraper.due_terms(state, tomorrow) == ["Platform"]
+    state.sweeps["Germany:Platform"]["next_due"] = tomorrow + 86400
+    assert scraper.due_terms(state, tomorrow) == ["SRE"]
+    params = [c.kwargs["params"] for c in http.call_args_list]
+    assert [p["keywords"] for p in params] == ["SRE", "SRE", "Platform", "SRE"]
+    assert [p["start"] for p in params] == [0, 10, 0, 20]
+    assert params[0]["f_TPR"] == "r86400"
+    assert not state.completed
+
+
+def test_supplement_partial_and_write_failure_keep_previous_offset(http, monkeypatch, run):
+    monkeypatch.setattr("sys.argv", ["main", "--country", "germany", "--mode", "supplement"])
+    monkeypatch.setattr(config, "SEARCH_TERMS", ["SRE"])
+    monkeypatch.setattr(sheets, "get_known_urls", lambda ws: set())
+    monkeypatch.setattr(sheets, "push_jobs", lambda jobs: (len(jobs), 0, jobs))
+    run.sweeps["Germany:SRE"] = {"offset": 20}
+    http.side_effect = [response(cards(*range(10))), response("", 429), response(cards(11))]
+    asyncio.run(main.main())
+    assert run.paused and run.sweeps["Germany:SRE"]["offset"] == 20
+    assert "next_due" not in run.sweeps["Germany:SRE"]
+    run.cooldown_until = 0
+    monkeypatch.setattr(sheets, "push_jobs", Mock(side_effect=RuntimeError("write failed")))
+    with pytest.raises(RuntimeError, match="write failed"):
+        asyncio.run(main.main())
+    assert run.sweeps["Germany:SRE"]["offset"] == 20
+
+
+def test_details_mode_oldest_first_all_untriaged_no_discovery(http, monkeypatch, run):
+    monkeypatch.setattr("sys.argv", ["main", "--country", "germany", "--mode", "details"])
+    monkeypatch.setattr(main, "validate_configs", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(sheets, "get_known_urls", Mock(side_effect=AssertionError))
+    ws = sheets.get_spreadsheet().worksheet.return_value
+    ws.title = "Germany"
+    rows = queued(1, 2, 3, 4)
+    rows[0] += ["scraped_at", "applied_at"]
+    rows[1][1] = "Cloud Automation Specialist"
+    rows[2][1] = "AWS Engineer"
+    rows[1] += ["2026-11-12", ""]
+    rows[2] += ["2026-11-10", ""]
+    rows[3] += ["2026-11-09", "2026-11-09"]
+    rows[4][2] = "Not Suitable"
+    ws.get_all_values.return_value = rows
+    http.side_effect = [response("", 503), response(DETAIL, url=URL + "1")]
+    asyncio.run(main.main())
+    assert http.call_args_list == [call(URL + "2"), call(URL + "1")]
+    assert "2" in run.retry_details
+    rows[1][3] = "filled"
+    asyncio.run(main.main())
+    assert http.call_count == 2
+    main.telegram_bot.send.assert_not_awaited()
+
+
+def test_employer_backfill_only_exact_blank_live_urls():
+    ws = Mock(title="Germany")
+    url = "https://example.org/careers/1"
+    ws.get_all_values.return_value = [
+        ["job_url", "title", "job_status", "description"],
+        [url, "Engineer", "", ""],
+        [url + "2", "Engineer", "Applied", ""],
+        [url + "3", "Engineer", "", "existing"],
+    ]
+    assert scraper.fill_details(ws, {url + suffix: {"description": "new"}
+                                     for suffix in ("", "2", "3", "4")}) == 1
+    ws.batch_update.assert_called_once_with([{"range": "D2", "values": [["new"]]}],
+                                            value_input_option="RAW")

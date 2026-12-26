@@ -210,7 +210,7 @@ class CheckWorksheetTests(unittest.TestCase):
         self.assertEqual(counts["protected"], 1)
 
     @mock.patch("job_finder.check_availability.check_job_url")
-    def test_only_suitable_rows_are_checked(self, check_url) -> None:
+    def test_untriaged_and_suitable_rows_are_checked(self, check_url) -> None:
         check_url.return_value = Availability("closed", "test closure")
         worksheet = FakeWorksheet(
             [
@@ -226,11 +226,11 @@ class CheckWorksheetTests(unittest.TestCase):
             _worksheet_args(dry_run=False, write_batch_size=100),
         )
 
-        self.assertEqual(counts["checked"], 1)
-        self.assertEqual(counts["protected"], 2)
+        self.assertEqual(counts["checked"], 2)
+        self.assertEqual(counts["protected"], 1)
         self.assertEqual(
             [[update["range"] for update in batch] for batch in worksheet.batch_updates],
-            [["A4"]],
+            [["A2", "A4"]],
         )
 
     @mock.patch("job_finder.check_availability.check_job_url")
@@ -370,3 +370,62 @@ class RateLimitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_rolling_persists_across_reordering_and_retries_unknown(tmp_path, monkeypatch):
+    from job_finder import check_availability as checks
+
+    ws = FakeWorksheet([["job_status", "job_url"], ["", "https://example.org/1"],
+                        ["Suitable", "https://example.org/2"], ["", "https://example.org/3"]])
+    args = _worksheet_args(dry_run=False, write_batch_size=10)
+    args.state_file, args.limit, args.rolling = tmp_path / "checks.json", 2, True
+    now = mock.Mock(return_value=10000)
+    monkeypatch.setattr(checks.time, "time", now)
+    check = mock.Mock(side_effect=[Availability("active", "OK"), Availability("unknown", "timeout"),
+                                  Availability("active", "OK"), Availability("closed", "gone")])
+    monkeypatch.setattr(checks, "check_job_url", check)
+    assert _check_worksheet(ws, args)["deferred"] == 1
+    ws.values.insert(1, ws.values.pop())
+    assert _check_worksheet(ws, args)["checked"] == 1
+    assert _check_worksheet(ws, args)["checked"] == 0
+    now.return_value += 3601
+    assert _check_worksheet(ws, args)["closed"] == 1
+    assert [c.args[0][-1] for c in check.call_args_list] == ["1", "2", "3", "2"]
+    assert ws.batch_updates == [[{"range": "A4", "values": [["Closed"]]}]]
+    assert "example.org" not in args.state_file.read_text()
+
+
+def test_rolling_reuses_verified_job_description_and_preserves_case(tmp_path, monkeypatch):
+    from job_finder import check_availability as checks
+
+    ws = FakeWorksheet([["job_status", "title", "job_url", "description"],
+                        ["", "Engineer", LINKEDIN_URL, ""]])
+    args = _worksheet_args(dry_run=False, write_batch_size=10)
+    args.state_file, args.limit, args.rolling = tmp_path / "checks.json", 1, True
+    html = checks._decode_page(b'<div class="show-more-less-html__markup"><p>Use Go and SQL</p></div>')
+    request = mock.Mock(return_value=(200, LINKEDIN_API_URL, html))
+    monkeypatch.setattr(checks, "_request_url", request)
+    assert _check_worksheet(ws, args)["descriptions"] == 1
+    assert ws.batch_updates == [[{"range": "D2", "values": [["Use Go and SQL"]]}]]
+    request.assert_called_once()
+    assert checks._posting_description(html, LINKEDIN_URL, LINKEDIN_API_URL + "9") == ""
+
+
+def test_employer_description_requires_a_single_matching_posting():
+    from job_finder.check_availability import _posting_description
+
+    url = "https://example.org/1"
+    body = ('<script type="application/ld+json">{"@type":"JobPosting",'
+            '"description":"<p>Build APIs</p>"}</script>')
+    assert _posting_description(body, url, url) == "Build APIs"
+    assert not _posting_description(body + body, url, url)
+    assert not _posting_description(body, url, url + "/jobs")
+
+
+def test_guest_404_followed_by_timeout_does_not_close_a_job(monkeypatch):
+    from job_finder import check_availability as checks
+
+    monkeypatch.setattr(checks, "_request_url", mock.Mock(side_effect=[
+        (404, LINKEDIN_API_URL, ""), TimeoutError()
+    ]))
+    assert check_job_url(LINKEDIN_URL, timeout=5).state == "unknown"

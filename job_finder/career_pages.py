@@ -1171,14 +1171,23 @@ async def main() -> None:
             status = f" [{job['job_status']}]" if job.get("job_status") else ""
             print(f"{job['company']}: {job['title']} — {job['location']}{status}\n    {job['job_url']}")
         print(f"\n{len(jobs)} matching role(s); nothing written (dry run).")
-    elif not jobs.empty:
-        rows_written, rows_skipped, new_jobs = sheets.push_jobs(jobs, dedup_company_title=True)
-        log.info("Written: %d  |  Skipped (dupes): %d", rows_written, rows_skipped)
-        messages = scrape_main.build_messages(new_jobs, rows_written, SOURCE_LABEL)
-        if messages:
-            await telegram_bot.send(messages)
     else:
-        log.info("No matching roles on any career page.")
+        # Refresh missing text on previously discovered roles even when dedup
+        # prevents them being appended again. Only use the exact employer URL.
+        descriptions = {job["job_url"]: {"description": job["description"]}
+                        for result in results for job in result.matched
+                        if (job.get("description") or "").strip()}
+        if descriptions and config.FETCH_DESCRIPTION:
+            filled = scraper.fill_details(sheets.get_worksheet(), descriptions)
+            log.info("Backfilled %d existing career-page descriptions.", filled)
+        if jobs.empty:
+            log.info("No matching roles on any career page.")
+        else:
+            rows_written, rows_skipped, new_jobs = sheets.push_jobs(jobs, dedup_company_title=True)
+            log.info("Written: %d  |  Skipped (dupes): %d", rows_written, rows_skipped)
+            messages = scrape_main.build_messages(new_jobs, rows_written, SOURCE_LABEL)
+            if messages:
+                await telegram_bot.send(messages)
 
     if failure_ratio_exceeded(results):
         failed = [r.board.company for r in results if r.error]

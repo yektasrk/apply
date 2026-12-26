@@ -1,10 +1,8 @@
 """
 check_availability.py - Mark closed job rows in Google Sheets.
 
-Only rows whose job_status is Suitable (or ⭐ Ultra Suitable) are checked. Those are the jobs we intend
-to apply to, so their availability is the only availability that changes a
-decision. Untriaged rows are left alone until they are triaged, and not-suitable
-rows are on their way to the archive sheet.
+Check untriaged and suitable jobs, preserving submitted and rejected rows.
+Rolling checks persist per-URL deadlines across small, scheduled batches.
 
 Usage:
   python -m job_finder.check_availability
@@ -33,6 +31,7 @@ import urllib.request
 from collections.abc import Iterable
 
 import gspread
+from bs4 import BeautifulSoup
 from gspread.utils import rowcol_to_a1
 
 from . import config
@@ -59,11 +58,7 @@ DEFAULT_RATE_LIMIT_COOLDOWN = 300
 MAX_RATE_LIMIT_COOLDOWN = 1800
 DEFAULT_WRITE_BATCH_SIZE = 100
 
-# Only jobs we actually intend to apply to are worth an availability check.
-# Untriaged rows are left alone until they are triaged, and not-suitable rows
-# are on their way to the archive sheet, so closing either one buys nothing and
-# costs an HTTP request per row.
-CHECKABLE_STATUSES = {"suitable", config.ULTRA_SUITABLE_VALUE.lower()}
+CHECKABLE_STATUSES = {"", "suitable", config.ULTRA_SUITABLE_VALUE.lower()}
 
 CLOSED_PHRASES = (
     "no longer accepting applications",
@@ -108,6 +103,7 @@ class Availability:
     reason: str
     rate_limited: bool = False
     retry_after: float | None = None
+    description: str = ""
 
     @property
     def is_closed(self) -> bool:
@@ -119,8 +115,7 @@ def _normalise_status(value: str) -> str:
 
 
 def _decode_page(raw: bytes) -> str:
-    text = raw.decode("utf-8", errors="ignore")
-    return html.unescape(text).lower()
+    return raw.decode("utf-8", errors="ignore")
 
 
 def _contains_closed_phrase(text: str) -> str | None:
@@ -241,6 +236,7 @@ def _classify_response(
     if status in {401, 403, 429, 999}:
         return Availability("unknown", f"HTTP {status}")
 
+    body = html.unescape(body).lower()
     phrase = _contains_closed_phrase(body)
     if phrase:
         return Availability("closed", f"matched phrase: {phrase!r}")
@@ -260,6 +256,30 @@ def _classify_response(
     if 200 <= status < 400:
         return Availability("active", f"HTTP {status}")
     return Availability("unknown", f"HTTP {status}")
+
+
+def _posting_description(body: str, original_url: str, final_url: str) -> str:
+    """Only reuse text identifiable as the exact posting, never a generic page."""
+    posting = _extract_linkedin_job_id(original_url)
+    if posting:
+        if _extract_linkedin_job_id(final_url) != posting or "show-more-less-html__markup" not in body:
+            return ""
+        node = BeautifulSoup(body, "html.parser").select_one(".show-more-less-html__markup")
+        return node.get_text("\n", strip=True) if node else ""
+    if final_url != original_url or "JobPosting" not in body:
+        return ""
+    from .career_pages import _job_postings, html_to_text
+
+    postings = []
+    for script in BeautifulSoup(body, "html.parser").select('script[type="application/ld+json"]'):
+        try:
+            postings.extend(_job_postings(json.loads(script.get_text())))
+        except json.JSONDecodeError:
+            continue
+    if len(postings) != 1 or (postings[0].get("url") or original_url) != original_url:
+        return ""
+    description = postings[0].get("description")
+    return html_to_text(description) if isinstance(description, str) else ""
 
 
 def check_job_url(
@@ -299,7 +319,9 @@ def check_job_url(
             availability = _classify_response(status, final_url, body, url)
 
         if availability.state == "active":
-            return availability
+            return dataclasses.replace(
+                availability, description=_posting_description(body, url, final_url)
+            )
         if availability.state == "closed":
             last_closed = availability
             continue
@@ -314,6 +336,10 @@ def check_job_url(
     ):
         return Availability("closed", LINKEDIN_CONFIRMED_CLOSED_REASON)
 
+    # A missing guest response alone is inconclusive if the public page
+    # timed out or was blocked. Leave the live row eligible for another try.
+    if linkedin_job_id and last_unknown and last_closed:
+        return last_unknown
     return last_closed or last_unknown or Availability(
         "unknown",
         "no availability signal",
@@ -338,6 +364,9 @@ def _target_tabs(
     if args.tab:
         return [spreadsheet.worksheet(args.tab)]
 
+    if args.country == "all":
+        return [spreadsheet.worksheet(config.COUNTRIES[key]["sheet_tab"])
+                for key in config.SEARCH_COUNTRIES]
     if args.country:
         try:
             tab_name = config.COUNTRIES[args.country.lower()]["sheet_tab"]
@@ -478,14 +507,26 @@ def _check_worksheet(ws: gspread.Worksheet, args: argparse.Namespace) -> dict[st
     state_path = getattr(args, "state_file", None)
     state = json.loads(state_path.read_text()) if state_path and state_path.exists() else {}
     pending = state.setdefault("pending", {})
-    previous = set(pending.get(ws.title, []))
-    eligible.sort(key=lambda item: _key(item[1]) not in previous)
+    rolling = getattr(args, "rolling", False)
+    active_count = len(eligible)
+    if rolling:
+        now = time.time()
+        # Keep all active URLs in the rotation, even after sorting or inserting rows.
+        history = state.setdefault("checks", {})
+        old = history.get(ws.title, {})
+        due = history[ws.title] = {_key(url): old.get(_key(url), now) for _, url in eligible}
+        eligible = [item for item in eligible if due[_key(item[1])] <= now]
+        eligible.sort(key=lambda item: due[_key(item[1])])
+    else:
+        previous = set(pending.get(ws.title, []))
+        eligible.sort(key=lambda item: _key(item[1]) not in previous)
+    descriptions = {}
     deadlines = state.setdefault("deadlines", {})
     strikes = {}
     attempted = set()
     counts.update(eligible=len(eligible), attempts=0, rate_limits=0, failed=0)
     shared = getattr(args, "linkedin_checkpoint", None)
-    wait_budget = MAX_WAIT_BUDGET
+    wait_budget = 0 if rolling else MAX_WAIT_BUDGET
     next_request = 0.0
     while eligible:
         earliest = math.inf
@@ -517,6 +558,8 @@ def _check_worksheet(ws: gspread.Worksheet, args: argparse.Namespace) -> dict[st
         availability = check_job_url(url, args.timeout)
         next_request = time.monotonic() + args.sleep
         if availability.rate_limited:
+            if rolling:
+                due[_key(url)] = time.time() + max(3600, availability.retry_after or 0)
             counts["rate_limits"] += 1
             strikes[host] = strikes.get(host, 0) + 1
             wait = _backoff(args.rate_limit_cooldown, strikes[host], availability.retry_after)
@@ -529,6 +572,15 @@ def _check_worksheet(ws: gspread.Worksheet, args: argparse.Namespace) -> dict[st
             continue
 
         eligible.pop(index)
+        if rolling:
+            # Closed rows disappear from the next eligible set. If a sheet edit
+            # prevented the write, retry that URL soon instead of losing it.
+            due[_key(url)] = time.time() + (86400 if availability.state == "active" else 3600)
+            col = headers.get("description")
+            row = values[sheet_row - 1]
+            if (config.FETCH_DESCRIPTION and availability.description and col is not None
+                    and (col >= len(row) or not row[col].strip())):
+                descriptions[url] = {"description": availability.description}
         counts[availability.state] += 1
         log.info("%s row %d: %s (%s)", ws.title, sheet_row, availability.state, availability.reason)
         if availability.is_closed:
@@ -541,6 +593,12 @@ def _check_worksheet(ws: gspread.Worksheet, args: argparse.Namespace) -> dict[st
             _flush_updates(ws, args, updates, counts)
 
     _flush_updates(ws, args, updates, counts)
+    counts["descriptions"] = 0
+    if descriptions and not args.dry_run:
+        from . import linkedin_client, scraper
+        counts["descriptions"] = scraper.fill_details(
+            ws, {linkedin_client.canonical_url(url): fields for url, fields in descriptions.items()}
+        )
     counts["checked"] = len(attempted)
     counts["verified"] = counts["active"] + counts["closed"]
     counts["failed"] = counts["unknown"]
@@ -551,11 +609,17 @@ def _check_worksheet(ws: gspread.Worksheet, args: argparse.Namespace) -> dict[st
         state["deadlines"] = {k: v for k, v in deadlines.items() if v > time.time()}
         state_path.write_text(json.dumps(state))
 
-    rate = counts["verified"] / counts["eligible"] if counts["eligible"] else 1
-    summary = (f"{ws.title}: verified={counts['verified']}/{counts['eligible']} ({rate:.1%}) "
+    target = counts["eligible"]
+    if rolling and args.limit:
+        target = min(args.limit, target)
+    rate = counts["verified"] / target if target else 1
+    summary = (f"{ws.title}: verified={counts['verified']}/{target} ({rate:.1%}) "
                f"attempted_rows={counts['checked']} attempts={counts['attempts']} "
                f"deferred={counts['deferred']} failed={counts['failed']} "
                f"HTTP_429={counts['rate_limits']} active={counts['active']} closed={counts['closed']}")
+    if rolling:
+        summary += (f" due={counts['eligible']} total_eligible={active_count}"
+                    f" descriptions_filled={counts['descriptions']}")
     log.info(summary)
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
@@ -622,7 +686,7 @@ def main() -> None:
         "--force",
         action="store_true",
         help=(
-            "Check every row regardless of job_status, not just Suitable ones. "
+            "Check every row regardless of job_status. "
             "Applied rows and rows with an application_result stay protected."
         ),
     )
@@ -631,9 +695,13 @@ def main() -> None:
         default=CLOSED_VALUE,
         help="Value to write into job_status",
     )
+    parser.add_argument("--rolling", action="store_true",
+                        help="Check due URLs in batches. Requires --state-file and a positive --limit.")
     parser.add_argument("--share-linkedin-cooldown", action="store_true")
     parser.add_argument("--state-file", type=Path, help="Persist deferred URL hashes and cooldowns")
     args = parser.parse_args()
+    if args.rolling and (not args.state_file or args.limit <= 0):
+        parser.error("--rolling requires --state-file and a positive --limit")
     if args.rate_limit_cooldown <= 0 or args.sleep < 0 or args.limit < 0:
         parser.error("Require a positive cooldown and nonnegative sleep and limit")
 
@@ -665,6 +733,13 @@ def main() -> None:
         "protected": 0,
         "blank_url": 0,
     }
+    if args.rolling and len(worksheets) > 1:
+        # Alternate first country even when the first request causes a shared pause.
+        cache = json.loads(args.state_file.read_text()) if args.state_file.exists() else {}
+        worksheets.sort(key=lambda ws: ws.title == cache.get("last_first"))
+        if not args.dry_run:
+            cache["last_first"] = worksheets[0].title
+            args.state_file.write_text(json.dumps(cache))
     for ws in worksheets:
         counts = _check_worksheet(ws, args)
         for key, value in counts.items():
