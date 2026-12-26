@@ -159,6 +159,14 @@ async def main() -> None:
     book = sheets.get_spreadsheet()
     store, state = linkedin_state.load(book)
     save = partial(linkedin_state.save, store, state)
+    if os.getenv("GITHUB_EVENT_NAME") == "schedule" and not state.paused:
+        # Long availability checks can leave several half-hour runs queued.
+        now = time.time()
+        if now - state.last_scheduled < 15 * 60:
+            report("Skipped a delayed schedule because discovery ran within the last 15 minutes.")
+            return
+        state.last_scheduled = now
+        save()
     if len(countries) > 1 and not state.paused:
         if state.next_country in countries:
             countries.remove(state.next_country)

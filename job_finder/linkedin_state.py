@@ -26,6 +26,7 @@ class State:
     throttled: bool = False
     cursors: dict[str, str] = field(default_factory=dict)
     next_country: str = ""
+    last_scheduled: float = 0
 
     def window(self, key: str, now: float) -> int:
         if key not in self.completed:

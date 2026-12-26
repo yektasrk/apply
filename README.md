@@ -277,7 +277,9 @@ so the filter decision stays visible.
 `.github/workflows/scrape-countries.yml` schedules discovery for both the
 Netherlands and Germany at minutes 08 and 38 of every UTC hour. It runs the
 countries sequentially and alternates the first country. GitHub may delay
-scheduled runs. Availability checks run separately at 00:00 UTC for the
+scheduled runs. Scheduled discovery defers when an earlier workflow is active
+to protect pending manual or daily checks. Scheduled starts less than 15 minutes apart are
+coalesced to avoid bursts after a long check. Availability checks run separately at 00:00 UTC for the
 Netherlands and 02:00 UTC for Germany. Manual runs check the selected country
 after discovery. Select `check_only` for one country to skip discovery and
 Telegram, or select `all` for the same discovery run as the half-hour schedule.

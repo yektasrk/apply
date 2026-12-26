@@ -21,13 +21,34 @@ on:
           - germany
           - all
 
-concurrency:
-  group: linkedin-jobs
-  cancel-in-progress: false
-
 jobs:
+  check-slot:
+    if: github.event.schedule == '8,38 * * * *'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      free: ${{ steps.check.outputs.free }}
+    steps:
+      - id: check
+        name: Keep scheduled discovery from replacing a pending check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          busy=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/scrape-countries.yml/runs?per_page=100" \
+            --jq "[.workflow_runs[] | select(.id < $GITHUB_RUN_ID and .status != \"completed\")] | length")
+          if [ "$busy" -eq 0 ]; then
+            echo "free=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Discovery deferred because an earlier workflow is still active." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   scrape:
-    if: ${{ github.event.schedule == '8,38 * * * *' || (github.event_name == 'workflow_dispatch' && (!inputs.check_only || inputs.country == 'all')) }}
+    needs: check-slot
+    if: >-
+      ${{ !cancelled() && (needs.check-slot.outputs.free == 'true' ||
+          (github.event_name == 'workflow_dispatch' && (!inputs.check_only || inputs.country == 'all'))) }}
+    concurrency: linkedin-jobs
     env:
       COUNTRY: ${{ inputs.country || 'all' }}
     runs-on: ubuntu-latest
@@ -71,6 +92,7 @@ jobs:
         run: python -m job_finder.main --country "$COUNTRY"
 
   mark-closed:
+    concurrency: linkedin-jobs
     needs: scrape
     if: ${{ !cancelled() && github.event.schedule != '8,38 * * * *' && inputs.country != 'all' }}
     env:

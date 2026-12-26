@@ -44,6 +44,7 @@ def response(text, code=200, url="", **headers):
 
 @pytest.fixture
 def http(monkeypatch):
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     get = Mock()
     monkeypatch.setattr(RequestsRotating, "get", get)
     monkeypatch.setattr(scraper.time, "sleep", Mock())
@@ -311,3 +312,17 @@ def test_archive_unavailable_stops_before_requests(http, monkeypatch, run):
     with pytest.raises(RuntimeError, match="archive down"):
         asyncio.run(main.main())
     http.assert_not_called()
+
+def test_delayed_scheduled_runs_do_not_burst(http, monkeypatch, run):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    monkeypatch.setattr("sys.argv", ["main", "--country", "all"])
+    monkeypatch.setattr(config, "LINKEDIN_COMBINE_TERMS", True)
+    monkeypatch.setattr(config, "FETCH_DESCRIPTION", False)
+    monkeypatch.setattr(sheets, "get_known_urls", lambda ws: set())
+    http.return_value = response(empty_page)
+    asyncio.run(main.main())
+    asyncio.run(main.main())
+    assert http.call_count == 2
+    run.last_scheduled -= 1800
+    asyncio.run(main.main())
+    assert http.call_count == 4
