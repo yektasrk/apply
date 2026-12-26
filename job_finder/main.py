@@ -23,12 +23,12 @@ log = logging.getLogger(__name__)
 
 
 def configure_country(country: str) -> None:
-    try:
-        country_config = config.COUNTRIES[country.lower()]
-    except KeyError:
-        available = ", ".join(sorted(config.COUNTRIES))
-        raise SystemExit(f"Unknown country '{country}'. Available: {available}")
+    country = country.lower()
+    if country not in config.SEARCH_COUNTRIES:
+        available = ", ".join(config.SEARCH_COUNTRIES)
+        raise SystemExit(f"Unsupported search country '{country}'. Available: {available}")
 
+    country_config = config.COUNTRIES[country]
     config.LOCATION = country_config["location"]
     config.GOOGLE_SHEET_TAB = country_config["sheet_tab"]
 

@@ -63,7 +63,7 @@ ID.
 ## Run Locally
 
 ```bash
-python -m job_finder.main --country denmark
+python -m job_finder.main --country germany
 python -m job_finder.add_job --country denmark https://www.linkedin.com/jobs/view/1234567890
 python -m job_finder.check_availability --dry-run
 python -m job_finder.check_availability --country denmark
@@ -242,8 +242,8 @@ so the filter decision stays visible.
 ## GitHub Actions
 
 `.github/workflows/scrape-countries.yml` runs on Python 3.13 runners, on a
-per-country UTC cron schedule defined in that file, and can be triggered manually
-with a `country` input. Each run resolves the country, then runs scraping and
+daily schedule for the Netherlands (00:00 UTC) and Germany (02:00 UTC).
+Manual and local searches are limited to these same two countries. Each run resolves the country, then runs scraping and
 closed-job marking as parallel jobs.
 
 `.github/workflows/career-pages.yml` runs [Career Pages](#career-pages) at

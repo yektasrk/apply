@@ -63,6 +63,9 @@ SEARCH_TERMS: list[str] = _env_list(
     ],
 )
 
+# Keep other country tabs available for managing existing applications.
+SEARCH_COUNTRIES = ("netherlands", "germany")
+
 COUNTRIES: dict[str, dict] = {
     "netherlands": {
         "location":   "Netherlands",
