@@ -243,8 +243,17 @@ so the filter decision stays visible.
 
 `.github/workflows/scrape-countries.yml` runs on Python 3.13 runners, on a
 daily schedule for the Netherlands (00:00 UTC) and Germany (02:00 UTC).
-Manual and local searches are limited to these same two countries. Each run resolves the country, then runs scraping and
-closed-job marking as parallel jobs.
+Manual and local searches are limited to these same two countries. Runs are serialized across countries. Availability checks follow scraping.
+Select `check_only` on a manual run to skip scraping and Telegram notifications.
+
+The checker defers a host on HTTP 429 and continues with other hosts. It retries
+with exponential delays plus up to 10% jitter, honoring longer Retry-After
+values. Three 429s per host or a 30-minute cumulative wait budget defer work
+to a later run. Actions caches URL hashes by country and shared host cooldown
+deadlines. On cache eviction the next run checks eligible rows in sheet order.
+Coverage is active plus closed divided by all eligible rows, including deferred
+rows. Below 80% the run emits a warning. Attempts include retries, while
+attempted rows count each row once. Failed rows had inconclusive responses.
 
 `.github/workflows/career-pages.yml` runs [Career Pages](#career-pages) at
 minute 15 of every fourth hour (UTC). A manual run takes optional `dry_run` and

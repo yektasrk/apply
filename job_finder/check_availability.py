@@ -18,7 +18,13 @@ import argparse
 import dataclasses
 import datetime
 import email.utils
+import hashlib
 import html
+import json
+import math
+import os
+import random
+from pathlib import Path
 import logging
 import re
 import ssl
@@ -101,6 +107,8 @@ else:
 class Availability:
     state: str
     reason: str
+    rate_limited: bool = False
+    retry_after: float | None = None
 
     @property
     def is_closed(self) -> bool:
@@ -121,6 +129,8 @@ def _contains_closed_phrase(text: str) -> str | None:
 
 
 def _extract_linkedin_job_id(url: str) -> str | None:
+    if _url_host(url) != "linkedin.com":
+        return None
     match = LINKEDIN_JOB_PATH_RE.search(url)
     if match:
         id_match = re.search(r"(\d+)$", match.group(1).rstrip("/"))
@@ -184,7 +194,8 @@ def _linkedin_job_has_empty_action_area(
 
 
 def _url_host(url: str) -> str:
-    return urllib.parse.urlparse(url).netloc.lower()
+    host = urllib.parse.urlparse(url).hostname or ""
+    return "linkedin.com" if host.endswith(".linkedin.com") else host
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
@@ -208,26 +219,18 @@ def _retry_after_seconds(value: str | None) -> float | None:
     return max(0.0, (retry_at - now).total_seconds())
 
 
-def _cooldown_remaining(host: str, cooldowns: dict[str, float]) -> float:
-    until = cooldowns.get(host, 0.0)
-    remaining = until - time.monotonic()
-    if remaining <= 0:
-        cooldowns.pop(host, None)
-        return 0.0
-    return remaining
+MAX_HOST_LIMITS = 3
+MAX_WAIT_BUDGET = 1800
 
 
-def _record_rate_limit(
-    host: str,
-    retry_after: str | None,
-    cooldowns: dict[str, float],
-    fallback_seconds: float,
-) -> float:
-    parsed_wait = _retry_after_seconds(retry_after)
-    wait_seconds = fallback_seconds if parsed_wait is None else parsed_wait
-    wait_seconds = max(0.0, min(wait_seconds, MAX_RATE_LIMIT_COOLDOWN))
-    cooldowns[host] = time.monotonic() + wait_seconds
-    return wait_seconds
+def _backoff(base: float, strikes: int, retry_after: float | None) -> float:
+    delay = min(MAX_RATE_LIMIT_COOLDOWN, base * 2 ** (strikes - 1))
+    # Never shorten a server's Retry-After, even beyond this run's wait budget.
+    return max(delay, retry_after or 0) + random.uniform(0, delay * 0.1)
+
+
+def _key(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
 def _request_url(url: str, timeout: int) -> tuple[int, str, str]:
@@ -284,12 +287,7 @@ def _classify_response(
 def check_job_url(
     url: str,
     timeout: int,
-    rate_limit_cooldowns: dict[str, float] | None = None,
-    rate_limit_cooldown: float = DEFAULT_RATE_LIMIT_COOLDOWN,
 ) -> Availability:
-    if rate_limit_cooldowns is None:
-        rate_limit_cooldowns = {}
-
     linkedin_job_id = _extract_linkedin_job_id(url)
     urls_to_try = []
     if linkedin_job_id:
@@ -302,16 +300,6 @@ def check_job_url(
     last_unknown: Availability | None = None
     linkedin_empty_action_responses = 0
     for candidate_url in urls_to_try:
-        host = _url_host(candidate_url)
-        remaining = _cooldown_remaining(host, rate_limit_cooldowns)
-        if remaining:
-            if last_unknown is None:
-                last_unknown = Availability(
-                    "unknown",
-                    f"rate limited: {host} cooldown active ({remaining:.0f}s remaining)",
-                )
-            continue
-
         try:
             status, final_url, body = _request_url(candidate_url, timeout)
         except urllib.error.HTTPError as error:
@@ -321,16 +309,8 @@ def check_job_url(
                 body = ""
             availability = _classify_response(error.code, error.url, body, url)
             if error.code == 429:
-                wait_seconds = _record_rate_limit(
-                    host,
-                    error.headers.get("Retry-After"),
-                    rate_limit_cooldowns,
-                    rate_limit_cooldown,
-                )
-                availability = Availability(
-                    "unknown",
-                    f"HTTP 429; cooling down {host} for {wait_seconds:.0f}s",
-                )
+                wait = _retry_after_seconds((error.headers or {}).get("Retry-After"))
+                return Availability("unknown", "HTTP 429", True, wait)
         except urllib.error.URLError as error:
             availability = Availability("unknown", f"request failed: {error.reason}")
         except TimeoutError:
@@ -430,7 +410,18 @@ def _flush_updates(
             batch_size,
         )
     else:
-        ws.batch_update(updates, value_input_option="RAW")
+        # A long backoff can outlive a sort, an application or a sheet edit.
+        fresh = ws.get_all_values()
+        safe = []
+        for update in updates:
+            row_number, original, header = update.pop("_snapshot")
+            if fresh and fresh[0] == header and row_number <= len(fresh) and fresh[row_number - 1] == original:
+                safe.append(update)
+        if len(safe) != batch_size:
+            log.warning("Skipped %d changed rows before writing", batch_size - len(safe))
+        batch_size = len(safe)
+        if safe:
+            ws.batch_update(safe, value_input_option="RAW")
         log.info(
             "%s: updated %d row(s) to %s in this batch",
             ws.title,
@@ -470,7 +461,7 @@ def _check_worksheet(ws: gspread.Worksheet, args: argparse.Namespace) -> dict[st
         if column in headers
     ]
     updates = []
-    rate_limit_cooldowns: dict[str, float] = {}
+    eligible = []
     counts = {
         "rows": max(0, len(values) - 1),
         "checked": 0,
@@ -504,47 +495,91 @@ def _check_worksheet(ws: gspread.Worksheet, args: argparse.Namespace) -> dict[st
             counts["protected"] += 1
             continue
 
-        counts["checked"] += 1
-        availability = check_job_url(
-            url,
-            args.timeout,
-            rate_limit_cooldowns=rate_limit_cooldowns,
-            rate_limit_cooldown=args.rate_limit_cooldown,
-        )
+        eligible.append((sheet_row, url))
+
+    state_path = getattr(args, "state_file", None)
+    state = json.loads(state_path.read_text()) if state_path and state_path.exists() else {}
+    pending = state.setdefault("pending", {})
+    previous = set(pending.get(ws.title, []))
+    eligible.sort(key=lambda item: _key(item[1]) not in previous)
+    deadlines = state.setdefault("deadlines", {})
+    strikes = {}
+    attempted = set()
+    counts.update(eligible=len(eligible), attempts=0, rate_limits=0, failed=0)
+    wait_budget = MAX_WAIT_BUDGET
+    next_request = 0.0
+    while eligible:
+        earliest = math.inf
+        for index, (sheet_row, url) in enumerate(eligible):
+            host = _url_host(url)
+            if strikes.get(host, 0) >= MAX_HOST_LIMITS:
+                continue
+            if args.limit and len(attempted) >= args.limit and sheet_row not in attempted:
+                continue
+            remaining = deadlines.get(_key(host), 0) - time.time()
+            if remaining <= 0:
+                break
+            earliest = min(earliest, remaining)
+        else:
+            if earliest > wait_budget:
+                break
+            _flush_updates(ws, args, updates, counts)
+            time.sleep(earliest)
+            wait_budget -= earliest
+            continue
+
+        delay = next_request - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        attempted.add(sheet_row)
+        counts["attempts"] += 1
+        availability = check_job_url(url, args.timeout)
+        next_request = time.monotonic() + args.sleep
+        if availability.rate_limited:
+            counts["rate_limits"] += 1
+            strikes[host] = strikes.get(host, 0) + 1
+            wait = _backoff(args.rate_limit_cooldown, strikes[host], availability.retry_after)
+            deadlines[_key(host)] = time.time() + wait
+            log.warning("%s HTTP 429 #%d, cooldown %.1fs%s", host, strikes[host], wait,
+                        " (deferred until next run)" if strikes[host] >= MAX_HOST_LIMITS else "")
+            continue
+
+        eligible.pop(index)
         counts[availability.state] += 1
-
-        title = (
-            row[headers["title"]].strip()
-            if "title" in headers and len(row) > headers["title"]
-            else url
-        )
-        log.info(
-            "%s row %d: %s - %s (%s)",
-            ws.title,
-            sheet_row,
-            availability.state,
-            title,
-            availability.reason,
-        )
-
+        log.info("%s row %d: %s (%s)", ws.title, sheet_row, availability.state, availability.reason)
         if availability.is_closed:
-            updates.append(
-                {
-                    "range": rowcol_to_a1(sheet_row, status_col + 1),
-                    "values": [[args.closed_value]],
-                }
-            )
-
-        if counts["checked"] % args.write_batch_size == 0:
+            updates.append({
+                "range": rowcol_to_a1(sheet_row, status_col + 1),
+                "values": [[args.closed_value]],
+                "_snapshot": (sheet_row, values[sheet_row - 1], values[0]),
+            })
+        if counts["attempts"] % args.write_batch_size == 0:
             _flush_updates(ws, args, updates, counts)
 
-        if args.limit and counts["checked"] >= args.limit:
-            break
-        if args.sleep:
-            time.sleep(args.sleep)
-
     _flush_updates(ws, args, updates, counts)
+    counts["checked"] = len(attempted)
+    counts["verified"] = counts["active"] + counts["closed"]
+    counts["failed"] = counts["unknown"]
+    counts["deferred"] = len(eligible)
+    counts["unknown"] += len(eligible)
+    if state_path and not args.dry_run:
+        pending[ws.title] = [_key(url) for _, url in eligible]
+        state["deadlines"] = {k: v for k, v in deadlines.items() if v > time.time()}
+        state_path.write_text(json.dumps(state))
 
+    rate = counts["verified"] / counts["eligible"] if counts["eligible"] else 1
+    summary = (f"{ws.title}: verified={counts['verified']}/{counts['eligible']} ({rate:.1%}) "
+               f"attempted_rows={counts['checked']} attempts={counts['attempts']} "
+               f"deferred={counts['deferred']} failed={counts['failed']} "
+               f"HTTP_429={counts['rate_limits']} active={counts['active']} closed={counts['closed']}")
+    log.info(summary)
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+            print(summary, file=out)
+    if rate < 0.8:
+        log.warning("Low verification coverage: %s", summary)
+        if os.getenv("GITHUB_ACTIONS"):
+            print(f"::warning::Low verification coverage: {summary}")
     return counts
 
 
@@ -612,7 +647,10 @@ def main() -> None:
         default=CLOSED_VALUE,
         help="Value to write into job_status",
     )
+    parser.add_argument("--state-file", type=Path, help="Persist deferred URL hashes and cooldowns")
     args = parser.parse_args()
+    if args.rate_limit_cooldown <= 0 or args.sleep < 0 or args.limit < 0:
+        parser.error("Require a positive cooldown and nonnegative sleep and limit")
 
     if args.write_batch_size < 1:
         parser.error("--write-batch-size must be at least 1")

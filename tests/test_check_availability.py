@@ -259,5 +259,96 @@ class CheckWorksheetTests(unittest.TestCase):
         self.assertEqual(worksheet.batch_updates, [])
 
 
+class RateLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.args = _worksheet_args(dry_run=False, write_batch_size=100)
+        self.ws = FakeWorksheet([
+            ["job_status", "job_url"],
+            ["Suitable", LINKEDIN_URL],
+            ["Suitable", "https://de.linkedin.com/jobs/view/123"],
+            ["Suitable", "https://example.com/42"],
+        ])
+
+    @mock.patch("job_finder.check_availability._request_url")
+    def test_numeric_employer_url_does_not_contact_linkedin(self, request):
+        url = "https://example.com/42"
+        request.return_value = (200, url, "ok")
+        check_job_url(url, 15)
+        request.assert_called_once_with(url, 15)
+
+    @mock.patch("job_finder.check_availability._request_url")
+    def test_rate_limit_overrides_tentative_closure(self, request):
+        request.side_effect = [(404, LINKEDIN_API_URL, ""),
+                               urllib.error.HTTPError(LINKEDIN_URL, 429, "", {"Retry-After": "7200"}, None)]
+        result = check_job_url(LINKEDIN_URL, 15)
+        self.assertTrue(result.rate_limited)
+        self.assertFalse(result.is_closed)
+        self.assertEqual(result.retry_after, 7200)
+
+    @mock.patch("job_finder.check_availability.random.uniform", return_value=0)
+    @mock.patch("job_finder.check_availability.time.sleep")
+    @mock.patch("job_finder.check_availability.time.time")
+    @mock.patch("job_finder.check_availability.check_job_url")
+    def test_other_host_progress_and_bounded_backoff(self, check, now, sleep, jitter):
+        now.return_value = 1000
+        def advance(seconds):
+            now.return_value += seconds
+        sleep.side_effect = advance
+        limited = Availability("unknown", "429", True)
+        check.side_effect = [limited, Availability("active", "200"), limited, limited]
+        counts = _check_worksheet(self.ws, self.args)
+        self.assertEqual([c.args[0] for c in check.call_args_list],
+                         [LINKEDIN_URL, "https://example.com/42", LINKEDIN_URL, LINKEDIN_URL])
+        self.assertEqual(sleep.call_args_list, [mock.call(60), mock.call(120)])
+        self.assertEqual(counts["eligible"], 3)
+        self.assertEqual(counts["checked"], 2)
+        self.assertEqual(counts["verified"], 1)
+        self.assertEqual(counts["deferred"], 2)
+        self.assertEqual(counts["failed"], 0)
+        self.assertEqual(self.ws.batch_updates, [])
+
+    @mock.patch("job_finder.check_availability.check_job_url")
+    def test_resume_by_url_after_reorder_and_long_retry_after(self, check):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as tmp:
+            self.args.state_file = Path(tmp) / "state.json"
+            check.side_effect = [Availability("unknown", "429", True, 7200), Availability("active", "200")]
+            counts = _check_worksheet(self.ws, self.args)
+            self.assertEqual(counts["deferred"], 2)
+            self.assertNotIn("linkedin.com", self.args.state_file.read_text())
+            self.ws.values.insert(1, self.ws.values.pop())
+            check.reset_mock()
+            check.side_effect = None
+            check.return_value = Availability("active", "200")
+            self.assertEqual(_check_worksheet(self.ws, self.args)["deferred"], 2)
+            with mock.patch("job_finder.check_availability.time.time", return_value=10**10):
+                self.assertEqual(_check_worksheet(self.ws, self.args)["verified"], 3)
+            self.assertEqual(check.call_args_list[1].args[0], LINKEDIN_URL)
+
+    @mock.patch("job_finder.check_availability.check_job_url")
+    def test_changed_rows_are_not_overwritten(self, check):
+        check.return_value = Availability("closed", "404")
+        self.ws.get_all_values = mock.Mock(side_effect=[self.ws.values, [self.ws.values[0]]])
+        self.assertEqual(_check_worksheet(self.ws, self.args)["updated"], 0)
+        self.assertFalse(self.ws.batch_updates)
+
+    @mock.patch("job_finder.check_availability.time.sleep")
+    @mock.patch("job_finder.check_availability.time.time")
+    @mock.patch("job_finder.check_availability.check_job_url")
+    def test_retry_after_recovery_counts_row_once(self, check, now, sleep):
+        self.ws.values = self.ws.values[:2]
+        now.return_value = 100
+        sleep.side_effect = lambda seconds: setattr(now, "return_value", 100 + seconds)
+        check.side_effect = [Availability("unknown", "429", True, 90), Availability("active", "200")]
+        counts = _check_worksheet(self.ws, self.args)
+        sleep.assert_called_once()
+        self.assertTrue(90 <= sleep.call_args.args[0] <= 96)
+        self.assertEqual(counts["attempts"], 2)
+        self.assertEqual(counts["checked"], 1)
+        self.assertEqual(counts["verified"], 1)
+        self.assertEqual(counts["unknown"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
