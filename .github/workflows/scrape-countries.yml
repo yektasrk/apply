@@ -2,8 +2,9 @@ name: Scrape Jobs
 
 on:
   schedule:
-    - cron: "0 0 * * *"   # netherlands
-    - cron: "0 2 * * *"   # germany
+    - cron: "8,38 * * * *"  # discover both countries
+    - cron: "0 0 * * *"   # netherlands availability
+    - cron: "0 2 * * *"   # germany availability
   workflow_dispatch:
     inputs:
       check_only:
@@ -11,51 +12,32 @@ on:
         type: boolean
         default: false
       country:
-        description: Country to scrape for jobs
+        description: Country to scrape (all runs discovery only)
         required: true
         default: netherlands
         type: choice
         options:
           - netherlands
           - germany
+          - all
 
 concurrency:
   group: linkedin-jobs
   cancel-in-progress: false
 
 jobs:
-  resolve-country:
-    runs-on: ubuntu-latest
-    outputs:
-      country: ${{ steps.country.outputs.country }}
-    steps:
-      - id: country
-        shell: bash
-        run: |
-          case "${{ github.event_name }}" in
-            workflow_dispatch)
-              country="${{ inputs.country }}"
-              ;;
-            schedule)
-              case "${{ github.event.schedule }}" in
-                "0 0 * * *") country="netherlands" ;;
-                "0 2 * * *") country="germany" ;;
-                *) echo "Unknown schedule: ${{ github.event.schedule }}" >&2; exit 1 ;;
-              esac
-              ;;
-            *)
-              echo "Unsupported event: ${{ github.event_name }}" >&2
-              exit 1
-              ;;
-          esac
-          echo "country=$country" >> "$GITHUB_OUTPUT"
-
   scrape:
-    if: ${{ !inputs.check_only }}
-    needs: resolve-country
+    if: ${{ github.event.schedule == '8,38 * * * *' || (github.event_name == 'workflow_dispatch' && (!inputs.check_only || inputs.country == 'all')) }}
+    env:
+      COUNTRY: ${{ inputs.country || 'all' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 25
     steps:
+      - name: Validate manual options
+        if: ${{ inputs.check_only && inputs.country == 'all' }}
+        run: |
+          echo "::error::Select a single country for closure checks."
+          exit 1
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -75,7 +57,7 @@ jobs:
           test -n "$GOOGLE_SERVICE_ACCOUNT_JSON"
           printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > service_account.json
 
-      - name: Scrape and append ${{ needs.resolve-country.outputs.country }}
+      - name: Discover jobs and process queued descriptions
         env:
           GOOGLE_SERVICE_ACCOUNT_FILE: service_account.json
           GOOGLE_SHEET_NAME: ${{ secrets.GOOGLE_SHEET_NAME }}
@@ -86,11 +68,13 @@ jobs:
           GOOGLE_ARCHIVE_SHEET_ID: ${{ secrets.GOOGLE_ARCHIVE_SHEET_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-        run: python -m job_finder.main --country "${{ needs.resolve-country.outputs.country }}"
+        run: python -m job_finder.main --country "$COUNTRY"
 
   mark-closed:
-    needs: [resolve-country, scrape]
-    if: ${{ !cancelled() && needs.resolve-country.result == 'success' }}
+    needs: scrape
+    if: ${{ !cancelled() && github.event.schedule != '8,38 * * * *' && inputs.country != 'all' }}
+    env:
+      COUNTRY: ${{ inputs.country || (github.event.schedule == '0 2 * * *' && 'germany' || 'netherlands') }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -120,7 +104,7 @@ jobs:
           restore-keys: |
             availability-v1-
 
-      - name: Mark closed jobs in ${{ needs.resolve-country.outputs.country }}
+      - name: Mark closed jobs
         shell: bash
         env:
           GOOGLE_SERVICE_ACCOUNT_FILE: service_account.json
@@ -133,7 +117,8 @@ jobs:
         run: |
           args=(
             --state-file availability-state.json
-            --country "${{ needs.resolve-country.outputs.country }}"
+            --country "$COUNTRY"
+            --share-linkedin-cooldown
             --sleep "${AVAILABILITY_CHECK_SLEEP:-3}"
             --write-batch-size "${AVAILABILITY_WRITE_BATCH_SIZE:-100}"
           )

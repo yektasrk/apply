@@ -9,8 +9,10 @@ import datetime
 import logging
 import os
 import sys
+import time
+from functools import partial
 
-from . import config
+from . import config, linkedin_state
 from . import scraper
 from . import sheets
 from . import telegram_bot
@@ -124,45 +126,88 @@ def report_searches(result: scraper.ScrapeResult) -> None:
     lines = [summary, ""]
     for search in result.searches:
         label = f"{search.term}: {search.status} ({search.count} cards)"
-        if "429" in search.error:
-            label += " HTTP 429"
+        if search.error.startswith("HTTP "):
+            label += f" {search.error}"
+        elif search.capped:
+            label += " — search limit reached, coverage may be incomplete"
         lines.append(f"- {label}")
-        if search.error and os.getenv("GITHUB_ACTIONS"):
+        if (search.error or search.capped) and os.getenv("GITHUB_ACTIONS"):
             print(f"::warning::{label}")
-    if result.missing_descriptions:
-        message = f"{result.missing_descriptions} new listings lack descriptions"
-        log.warning(message)
-        if os.getenv("GITHUB_ACTIONS"):
-            print(f"::warning::{message}")
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
             print("\n".join(lines), file=out)
 
 
+def report(message: str) -> None:
+    log.info(message)
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+            print(message, file=out)
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--country", required=True, help="Country key from config.COUNTRIES")
+    parser.add_argument("--country", required=True, choices=(*config.SEARCH_COUNTRIES, "all"))
     args = parser.parse_args()
-    configure_country(args.country)
     validate_configs()
+    if min(config.HOURS_OLD, config.LINKEDIN_MAX_PAGES, config.RESULTS_WANTED) < 1:
+        parser.error("Search hours, pages and result limit must be positive")
+    if not config.SEARCH_TERMS or config.LINKEDIN_DETAILS_PER_RUN < 0:
+        parser.error("Provide search terms and a nonnegative description budget")
 
-    known = sheets.get_known_urls(sheets.get_worksheet())
-    result = scraper.scrape_all_terms(known)
-    report_searches(result)
-    if result.all_failed:
-        raise SystemExit("All LinkedIn searches failed. Check the per-term results.")
-    if result.jobs.empty:
-        log.info("No new listings from completed searches.")
-        return
+    countries = list(config.SEARCH_COUNTRIES) if args.country == "all" else [args.country]
+    book = sheets.get_spreadsheet()
+    store, state = linkedin_state.load(book)
+    save = partial(linkedin_state.save, store, state)
+    if len(countries) > 1 and not state.paused:
+        if state.next_country in countries:
+            countries.remove(state.next_country)
+            countries.insert(0, state.next_country)
+        state.next_country = countries[1]
+    failed = []
+    tabs = {}
+    for country in countries:
+        if state.paused:
+            break
+        if tabs:
+            time.sleep(scraper.REQUEST_GAP)
+        configure_country(country)
+        ws = book.worksheet(config.GOOGLE_SHEET_TAB)
+        tabs[country] = ws
+        known = sheets.get_known_urls(ws)
+        result = scraper.scrape_all_terms(known, state)
+        if state.paused:
+            save()
+        report_searches(result)
+        if result.all_failed:
+            failed.append(country)
+            continue
+        if not result.jobs.empty:
+            written, skipped, jobs = sheets.push_jobs(result.jobs)
+            log.info("Written: %d  |  Skipped (dupes): %d", written, skipped)
+        state.completed.update(result.checkpoints)
+        save()
+        if not result.jobs.empty:
+            messages = build_messages(jobs, written)
+            if messages:
+                await telegram_bot.send(messages)
 
-    # Recheck at write time in case the sheet changed during enrichment.
-    rows_written, rows_skipped, new_jobs = sheets.push_jobs(result.jobs)
-    log.info("Written: %d  |  Skipped (dupes): %d", rows_written, rows_skipped)
+    remaining = config.LINKEDIN_DETAILS_PER_RUN
+    for index, (country, ws) in enumerate(tabs.items()):
+        if state.paused:
+            break
+        configure_country(country)
+        slots = len(tabs) - index
+        allowance = (remaining + slots - 1) // slots
+        before = state.used
+        report(scraper.enrich(ws, state, save, allowance))
+        remaining -= max(0, state.used - before)
 
-    messages = build_messages(new_jobs, rows_written)
-    if messages:
-        await telegram_bot.send(messages)
-    log.info("Done ✓")
+    if state.paused:
+        until = datetime.datetime.fromtimestamp(state.cooldown_until, datetime.UTC)
+        report(f"LinkedIn paused until {until.isoformat()}. Remaining requests deferred.")
+    if failed:
+        raise SystemExit(f"All LinkedIn searches failed for {', '.join(failed)}.")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import urllib.error
 from argparse import Namespace
 from unittest import mock
 
+from job_finder.linkedin_state import State
 from job_finder.check_availability import (
     Availability,
     LINKEDIN_CONFIRMED_CLOSED_REASON,
@@ -124,6 +125,23 @@ def _worksheet_args(*, dry_run: bool, write_batch_size: int) -> Namespace:
 
 
 class CheckWorksheetTests(unittest.TestCase):
+    @mock.patch("job_finder.check_availability.linkedin_state.save")
+    @mock.patch("job_finder.check_availability.check_job_url")
+    def test_share_first_linkedin_429_and_continue_other_hosts(self, check_url, save):
+        check_url.side_effect = [Availability("unknown", "HTTP 429", True, 7200),
+                                 Availability("active", "OK")]
+        ws = FakeWorksheet([["job_status", "job_url"], ["Suitable", LINKEDIN_URL],
+                            ["Suitable", LINKEDIN_URL + "?foo"], ["Suitable", "https://example.com/job"]])
+        args = _worksheet_args(dry_run=False, write_batch_size=10)
+        state = State()
+        args.linkedin_checkpoint = (mock.Mock(), state)
+        counts = _check_worksheet(ws, args)
+        self.assertTrue(state.paused)
+        self.assertEqual(counts["deferred"], 2)
+        self.assertEqual(counts["active"], 1)
+        self.assertEqual(check_url.call_count, 2)
+        save.assert_called_once_with(*args.linkedin_checkpoint)
+
     @mock.patch("job_finder.check_availability.check_job_url")
     def test_writes_pending_updates_after_each_checked_batch(self, check_url) -> None:
         check_url.return_value = Availability("closed", "test closure")

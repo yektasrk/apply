@@ -1,17 +1,19 @@
 """LinkedIn URL identity and single-page enrichment for JobSpy 1.5.0."""
 
 import re
+import time
 from contextlib import contextmanager
 from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 from jobspy.linkedin import LinkedIn
-from jobspy.linkedin.constant import headers
+from jobspy.linkedin.constant import empty_page, headers, jobs_per_page
 from jobspy.linkedin.util import is_job_remote, parse_location
 from jobspy.model import Country, JobPost, ScraperInput
 from jobspy.util import RequestsRotating, create_session
 
 from . import config
+from .retries import retry_after_seconds
 
 
 def job_id(url: str) -> str | None:
@@ -102,3 +104,48 @@ def fetch_details(client: LinkedIn, url: str, *, manual: bool = False) -> dict:
         )
         result["is_remote"] = is_job_remote(result["title"], parse_location(result["location"]))
     return result
+
+
+def search_cards(term: str, hours: int) -> tuple[list[dict], str, float | None]:
+    """Bound actual pages and retain Retry-After, which scrape_jobs discards."""
+    rows = {}
+    error = ""
+    with detail_client() as client:
+        client.scraper_input = ScraperInput(
+            search_term=term, location=config.LOCATION, hours_old=hours, distance=50,
+            fetch_description=False,
+        )
+        params = client._search_params()
+        for page in range(config.LINKEDIN_MAX_PAGES):
+            if page:
+                time.sleep(5)
+            try:
+                response = client.session.get(
+                    f"{client.base_url}/jobs-guest/jobs/api/seeMoreJobPostings/search",
+                    params={**params, "start": page * jobs_per_page},
+                )
+                if response.status_code != 200:
+                    return list(rows.values()), f"HTTP {response.status_code}", retry_after_seconds(
+                        response.headers.get("Retry-After")
+                    )
+                cards = BeautifulSoup(response.text, "html.parser").select(".base-search-card")
+                if not cards and response.text.strip() != empty_page:
+                    return list(rows.values()), "Unexpected search page", None
+                for card in cards:
+                    posting = card.get("data-entity-urn", "").split(":")[-1]
+                    if not posting.isdigit():
+                        error = "Missing posting ID"
+                        continue
+                    if posting in rows:
+                        continue
+                    try:
+                        rows[posting] = client._process_job(card, posting).model_dump()
+                    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                        error = f"Unreadable card: {exc}"
+                    if len(rows) >= config.RESULTS_WANTED:
+                        return list(rows.values()), error, None
+                if len(cards) < jobs_per_page:
+                    break
+            except Exception as exc:
+                return list(rows.values()), str(exc) or type(exc).__name__, None
+    return list(rows.values()), error, None

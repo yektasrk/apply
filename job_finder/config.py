@@ -174,3 +174,8 @@ GOOGLE_ARCHIVE_SHEET_ID = _sheet_setting("GOOGLE_ARCHIVE_SHEET_ID")
 #    For a private channel use the numeric ID e.g. "-1001234567890"
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "")
+
+# LinkedIn discovery and queued detail lookups, shared across both countries.
+LINKEDIN_COMBINE_TERMS = _env_flag("LINKEDIN_COMBINE_TERMS", True)
+LINKEDIN_MAX_PAGES = _env_int("LINKEDIN_MAX_PAGES", 2)
+LINKEDIN_DETAILS_PER_RUN = _env_int("LINKEDIN_DETAILS_PER_RUN", 4)

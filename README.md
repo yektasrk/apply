@@ -41,20 +41,36 @@ tabs are defined in `job_finder/config.py`.
 
 ### LinkedIn discovery
 
-JobSpy 1.5.0 collects search cards without descriptions. Before requesting
-details the scraper combines all terms by LinkedIn posting ID, then removes
-postings already in the country's live or archived tab. Each remaining job
-gets one detail lookup unless `FETCH_DESCRIPTION=false`. The manual URL command
-uses the same detail parser. The adapter in `job_finder/linkedin_client.py`
-uses JobSpy's private LinkedIn parser, so run the parser tests before upgrading.
+JobSpy 1.5.0 parses listing cards and details. The adapter in
+`job_finder/linkedin_client.py` controls pagination so it can stop on the first
+429 and read Retry-After. Run the parser tests before upgrading JobSpy.
 
-The Actions summary shows how many cards were duplicates, already known, new,
-or missing descriptions. Each term is reported as successful, genuinely empty,
-partial (some pages failed), or failed. Partial results are kept. If all terms
-fail, the scrape exits with an error. When a detail request fails, the listing
-is still saved and the workflow warns about missing descriptions. Searches and
-detail lookups are spaced three seconds apart, with a minute after HTTP 429 or
-longer if the detail response specifies a longer Retry-After.
+- Each country uses one Boolean OR query by default. Set
+  `LINKEDIN_COMBINE_TERMS=false` for separate queries with independent timestamps.
+  Each query stops at `LINKEDIN_MAX_PAGES` (2 by default) or `RESULTS_WANTED`,
+  whichever comes first. Combined ranking and page limits can miss postings.
+- The first search looks back `HOURS_OLD` (36 hours). Later searches cover time
+  since the last successful search plus 15 minutes, rounded up to whole hours
+  and capped at that same maximum. Partial results are kept. Failed or partial
+  searches do not advance their timestamps. A sheet write must succeed first.
+- Discovery deduplicates by posting ID against both live and archived URLs,
+  writes new cards, and sends Telegram alerts before opening job pages.
+- Live LinkedIn rows with blank descriptions serve as the retry queue, including
+  existing rows. Untriaged jobs must match the core roles in `fit.py`. Suitable
+  jobs also qualify. Title exclusions, application evidence and closed, applied
+  or rejected rows are skipped. The worker rechecks URLs and fills only empty
+  detail fields. A failed lookup stays queued without a second alert.
+- `FETCH_DESCRIPTION=false` disables enrichment. Otherwise up to
+  `LINKEDIN_DETAILS_PER_RUN` (4) requests are shared between the two countries.
+  The daily allowance starts at 40 attempts across both countries. After
+  throttling it halves at the next UTC day boundary (minimum 10). A day with
+  detail attempts and no throttling restores 10, up to 40.
+- A 429, 403 or 999 during discovery or enrichment pauses both countries for
+  at least one hour, honoring longer Retry-After values. The workflow summary
+  reports search outcomes, detail counts and pauses. A hidden tab named
+  `_linkedin_state` in the live spreadsheet holds checkpoints, the daily
+  allowance, queue cursors and cooldown. Keep it intact. Avoid concurrent local
+  runs against the same sheet. Manual single-URL imports are independent.
 
 ### Google Sheets
 
@@ -258,16 +274,20 @@ so the filter decision stays visible.
 
 ## GitHub Actions
 
-`.github/workflows/scrape-countries.yml` runs on Python 3.13 runners, on a
-daily schedule for the Netherlands (00:00 UTC) and Germany (02:00 UTC).
-Manual and local searches are limited to these same two countries. Runs are serialized across countries. Availability checks follow scraping.
-Select `check_only` on a manual run to skip scraping and Telegram notifications.
+`.github/workflows/scrape-countries.yml` schedules discovery for both the
+Netherlands and Germany at minutes 08 and 38 of every UTC hour. It runs the
+countries sequentially and alternates the first country. GitHub may delay
+scheduled runs. Availability checks run separately at 00:00 UTC for the
+Netherlands and 02:00 UTC for Germany. Manual runs check the selected country
+after discovery. Select `check_only` for one country to skip discovery and
+Telegram, or select `all` for the same discovery run as the half-hour schedule.
+Use `python -m job_finder.main --country all` for both countries locally.
 
-The checker defers a host on HTTP 429 and continues with other hosts. It retries
-with exponential delays plus up to 10% jitter, honoring longer Retry-After
-values. Three 429s per host or a 30-minute cumulative wait budget defer work
-to a later run. Actions caches URL hashes by country and shared host cooldown
-deadlines. On cache eviction the next run checks eligible rows in sheet order.
+The scheduled checker shares the LinkedIn cooldown and defers LinkedIn on
+the first 429. It continues checking other hosts with exponential backoff,
+honoring Retry-After. Three 429s per other host or a 30-minute cumulative wait
+budget defer work to a later run. Actions caches deferred URL hashes and
+host deadlines. On eviction the next run checks eligible rows in sheet order.
 Coverage is active plus closed divided by all eligible rows, including deferred
 rows. Below 80% the run emits a warning. Attempts include retries, while
 attempted rows count each row once. Failed rows had inconclusive responses.

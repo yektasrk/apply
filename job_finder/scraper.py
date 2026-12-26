@@ -8,9 +8,10 @@ import time
 from dataclasses import dataclass
 
 import pandas as pd
-from jobspy import scrape_jobs
+from gspread.utils import rowcol_to_a1
 
-from . import config
+from . import config, fit
+from .linkedin_state import State
 from . import linkedin_client as linkedin
 from .retries import retry_after_seconds
 
@@ -66,6 +67,10 @@ class SearchOutcome:
     error: str = ""
 
     @property
+    def capped(self) -> bool:
+        return self.count >= min(config.RESULTS_WANTED, config.LINKEDIN_MAX_PAGES * linkedin.jobs_per_page)
+
+    @property
     def status(self) -> str:
         if self.error:
             return "partial" if self.count else "failed"
@@ -78,13 +83,11 @@ class ScrapeResult:
     searches: list[SearchOutcome]
     duplicates: int
     known: int
-    detail_requests: int = 0
-    detail_429s: int = 0
-    missing_descriptions: int = 0
+    checkpoints: dict[str, float]
 
     @property
     def all_failed(self) -> bool:
-        return all(search.status == "failed" for search in self.searches)
+        return bool(self.searches) and all(search.status == "failed" for search in self.searches)
 
     def summary(self) -> str:
         cards = sum(search.count for search in self.searches)
@@ -92,87 +95,136 @@ class ScrapeResult:
         return (
             f"LinkedIn {config.LOCATION}: cards={cards} unique={cards - self.duplicates} "
             f"duplicates={self.duplicates} known={self.known} new={len(self.jobs)} "
-            f"detail_requests={self.detail_requests} missing_descriptions={self.missing_descriptions} "
-            f"search_429s={limited} detail_429s={self.detail_429s}"
+            f"search_429s={limited}"
         )
 
 
-# JobSpy spaces pagination, but successive searches and individual details
-# are separate calls. Pause between them, including after a throttled term.
 REQUEST_GAP = 3
-RATE_LIMIT_PAUSE = 60
 
 
-def _scrape_one_term(term: str) -> pd.DataFrame:
-    return scrape_jobs(
-        site_name=["linkedin"],
-        search_term=term,
-        location=config.LOCATION,
-        results_wanted=config.RESULTS_WANTED,
-        hours_old=config.HOURS_OLD,
-        is_remote=config.REMOTE_ONLY,
-        job_type=config.JOB_TYPE,
-        proxies=config.PROXIES or None,
-        fetch_description=False,
-    )
-
-
-def scrape_all_terms(known_urls: set[str]) -> ScrapeResult:
-    """Discover first. Only request details for the first occurrence of a new ID."""
-    searches = []
-    listings = {}
-    delay = 0
-    for term in config.SEARCH_TERMS:
-        if delay:
-            time.sleep(delay)
-        try:
-            frame = _scrape_one_term(term)
-        except Exception as exc:
-            log.exception("Search failed for %s", term)
-            outcome = SearchOutcome(term, 0, str(exc) or type(exc).__name__)
-        else:
-            # Pagination can fail after several good pages. Read metadata
-            # before merging and retain every card that did arrive.
-            error = frame.attrs.get("errors", {}).get("linkedin", "")
-            outcome = SearchOutcome(term, len(frame), error)
-            for row in frame.to_dict("records"):
-                url = linkedin.canonical_url(row["job_url"])
-                if url not in listings:
-                    listings[url] = {**row, "job_url": url, "search_term": term}
+def scrape_all_terms(known_urls: set[str], state: State) -> ScrapeResult:
+    """Discover cards. The caller commits checkpoints only after the sheet write."""
+    searches, listings, checkpoints = [], {}, {}
+    terms = config.SEARCH_TERMS
+    if config.LINKEDIN_COMBINE_TERMS:
+        terms = [" OR ".join(terms)]
+    for term in terms:
+        if state.paused:
+            break
+        if searches:
+            time.sleep(REQUEST_GAP)
+        key = f"{config.LOCATION}:{term}"
+        started = time.time()
+        hours = state.window(key, started)
+        rows, error, retry_after = linkedin.search_cards(term, hours)
+        outcome = SearchOutcome(term, len(rows), error)
         searches.append(outcome)
-        delay = RATE_LIMIT_PAUSE if "429" in outcome.error else REQUEST_GAP
-        log.log(
-            logging.WARNING if outcome.error else logging.INFO,
-            "Search %s: %s (%d cards) %s",
-            term, outcome.status, outcome.count, outcome.error,
-        )
+        for row in rows:
+            url = linkedin.canonical_url(row["job_url"])
+            listings.setdefault(url, {**row, "job_url": url, "search_term": term})
+        log.log(logging.WARNING if error else logging.INFO,
+                "Search %s (%dh): %s (%d cards) %s", term, hours, outcome.status, len(rows), error)
+        if error in {"HTTP 429", "HTTP 403", "HTTP 999"}:
+            state.pause(retry_after)
+            break
+        if not error:
+            checkpoints[key] = started
 
     known = {linkedin.canonical_url(url) for url in known_urls}
     new = [row for url, row in listings.items() if url not in known]
-    result = ScrapeResult(
-        jobs=pd.DataFrame(),
+    return ScrapeResult(
+        jobs=mark_title_mismatches(pd.DataFrame(new)),
         searches=searches,
         duplicates=sum(s.count for s in searches) - len(listings),
         known=len(listings) - len(new),
+        checkpoints=checkpoints,
     )
-    if new and config.FETCH_DESCRIPTION:
-        with linkedin.detail_client() as client:
-            for row in new:
-                time.sleep(delay)
-                delay = REQUEST_GAP
-                result.detail_requests += 1
-                try:
-                    row.update(linkedin.fetch_details(client, row["job_url"]))
-                except linkedin.DetailError as exc:
-                    log.warning("Detail unavailable for %s: %s", row["job_url"], exc)
-                    if exc.status == 429:
-                        result.detail_429s += 1
-                        delay = max(RATE_LIMIT_PAUSE, retry_after_seconds(exc.retry_after) or 0)
-                if not row.get("description"):
-                    result.missing_descriptions += 1
 
-    result.jobs = mark_title_mismatches(pd.DataFrame(new))
-    return result
+
+# Blank descriptions are the durable queue. Never overwrite application data
+# or re-enqueue archived rows. Re-resolve URLs after network calls and sorting.
+DETAIL_COLUMNS = ("description", "job_level", "job_type", "company_industry",
+                  "min_amount", "max_amount", "currency")
+
+
+def pending_rows(ws):
+    values = ws.get_all_values()
+    headers = values[0] if values else []
+    required = {"job_url", "title", "job_status", "description"}
+    if not required.issubset(headers):
+        raise RuntimeError(f"Missing enrichment columns in {ws.title}")
+    pending = {}
+    for number, values_row in enumerate(values[1:], 2):
+        row = dict(zip(headers, values_row))
+        url = row.get("job_url", "")
+        status = row.get("job_status", "").strip()
+        title = row.get("title", "")
+        if (row.get("description") or row.get("applied_at") or row.get("application_result")
+                or status not in ("", "Suitable", config.ULTRA_SUITABLE_VALUE)
+                or not linkedin.job_id(url) or TITLE_MISMATCH_PATTERN.search(title)
+                or (not status and not fit.CORE_TITLE.search(title))):
+            continue
+        pending[linkedin.canonical_url(url)] = (number, row)
+    return headers, pending
+
+
+def fill_details(ws, completed: dict) -> int:
+    if not completed:
+        return 0
+    headers, pending = pending_rows(ws)
+    updates = []
+    filled = 0
+    for url, fields in completed.items():
+        if url not in pending:
+            continue
+        number, row = pending[url]
+        for name in DETAIL_COLUMNS:
+            if name in headers and not row.get(name) and fields.get(name) not in (None, ""):
+                updates.append({"range": rowcol_to_a1(number, headers.index(name) + 1),
+                                "values": [[str(fields[name])]]})
+        filled += 1
+    if updates:
+        ws.batch_update(updates, value_input_option="RAW")
+    return filled
+
+
+def enrich(ws, state: State, save, allowance: int) -> str:
+    """Attempt a bounded slice of the queue, rotating past unsuccessful jobs."""
+    state.rollover()
+    limit = min(allowance, state.limit - state.used)
+    if state.paused or not config.FETCH_DESCRIPTION or limit <= 0:
+        return f"{ws.title}: details skipped, daily requests={state.used}/{state.limit}"
+    urls = list(pending_rows(ws)[1])
+    last = state.cursors.get(ws.title)
+    if last in urls:
+        pos = urls.index(last) + 1
+        urls = urls[pos:] + urls[:pos]
+    completed = {}
+    attempts = 0
+    with linkedin.detail_client() as client:
+        for url in urls[:limit]:
+            time.sleep(REQUEST_GAP)
+            state.rollover()
+            if state.used >= state.limit:
+                break
+            state.used += 1
+            state.cursors[ws.title] = url
+            save()  # Reserve before the request, even if the runner is interrupted.
+            attempts += 1
+            try:
+                fields = linkedin.fetch_details(client, url)
+            except linkedin.DetailError as exc:
+                log.warning("Detail unavailable for %s: %s", url, exc)
+                if exc.status in {429, 403, 999}:
+                    state.pause(retry_after_seconds(exc.retry_after))
+                    save()
+                    break
+            else:
+                if fields.get("description"):
+                    completed[url] = fields
+    filled = fill_details(ws, completed)
+    return (f"{ws.title}: queued={len(urls)} detail_requests={attempts} filled={filled} "
+            f"remaining={len(urls) - filled} daily requests={state.used}/{state.limit}")
 
 
 def scrape_single_url(url: str) -> pd.Series:

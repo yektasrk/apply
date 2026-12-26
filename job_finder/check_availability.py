@@ -36,7 +36,7 @@ import gspread
 from gspread.utils import rowcol_to_a1
 
 from . import config
-from . import sheets
+from . import sheets, linkedin_state
 from .retries import retry_after_seconds
 
 logging.basicConfig(
@@ -484,12 +484,15 @@ def _check_worksheet(ws: gspread.Worksheet, args: argparse.Namespace) -> dict[st
     strikes = {}
     attempted = set()
     counts.update(eligible=len(eligible), attempts=0, rate_limits=0, failed=0)
+    shared = getattr(args, "linkedin_checkpoint", None)
     wait_budget = MAX_WAIT_BUDGET
     next_request = 0.0
     while eligible:
         earliest = math.inf
         for index, (sheet_row, url) in enumerate(eligible):
             host = _url_host(url)
+            if shared and host == "linkedin.com" and shared[1].paused:
+                continue
             if strikes.get(host, 0) >= MAX_HOST_LIMITS:
                 continue
             if args.limit and len(attempted) >= args.limit and sheet_row not in attempted:
@@ -518,6 +521,9 @@ def _check_worksheet(ws: gspread.Worksheet, args: argparse.Namespace) -> dict[st
             strikes[host] = strikes.get(host, 0) + 1
             wait = _backoff(args.rate_limit_cooldown, strikes[host], availability.retry_after)
             deadlines[_key(host)] = time.time() + wait
+            if shared and host == "linkedin.com":
+                shared[1].pause(wait)
+                linkedin_state.save(*shared)
             log.warning("%s HTTP 429 #%d, cooldown %.1fs%s", host, strikes[host], wait,
                         " (deferred until next run)" if strikes[host] >= MAX_HOST_LIMITS else "")
             continue
@@ -625,6 +631,7 @@ def main() -> None:
         default=CLOSED_VALUE,
         help="Value to write into job_status",
     )
+    parser.add_argument("--share-linkedin-cooldown", action="store_true")
     parser.add_argument("--state-file", type=Path, help="Persist deferred URL hashes and cooldowns")
     args = parser.parse_args()
     if args.rate_limit_cooldown <= 0 or args.sleep < 0 or args.limit < 0:
@@ -643,6 +650,8 @@ def main() -> None:
 
     spreadsheet = _sheet()
     worksheets = _target_tabs(spreadsheet, args)
+    if args.share_linkedin_cooldown and not args.dry_run:
+        args.linkedin_checkpoint = linkedin_state.load(spreadsheet)
     if not worksheets:
         raise SystemExit("No matching worksheets found.")
 
