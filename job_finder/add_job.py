@@ -7,6 +7,7 @@ import argparse
 import logging
 
 from . import config
+from . import linkedin_client as linkedin
 from . import scraper
 from . import sheets
 
@@ -37,6 +38,13 @@ def main() -> None:
 
     configure_country(args.country)
     url = args.url.strip()
+
+    if not linkedin.job_id(url):
+        parser.error("Expected a LinkedIn job URL with a posting ID")
+    known = sheets.get_known_urls(sheets.get_worksheet())
+    if linkedin.canonical_url(url) in {linkedin.canonical_url(item) for item in known}:
+        print("Already in sheet or archive.")
+        return
 
     job = scraper.scrape_single_url(url)
     log.info("Fetched: '%s' @ %s", job.get("title"), job.get("company"))

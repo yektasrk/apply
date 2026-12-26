@@ -7,6 +7,7 @@ import asyncio
 import argparse
 import datetime
 import logging
+import os
 import sys
 
 from . import config
@@ -117,6 +118,27 @@ def validate_configs() -> None:
         sys.exit(1)
 
 
+def report_searches(result: scraper.ScrapeResult) -> None:
+    summary = result.summary()
+    log.info(summary)
+    lines = [summary, ""]
+    for search in result.searches:
+        label = f"{search.term}: {search.status} ({search.count} cards)"
+        if "429" in search.error:
+            label += " HTTP 429"
+        lines.append(f"- {label}")
+        if search.error and os.getenv("GITHUB_ACTIONS"):
+            print(f"::warning::{label}")
+    if result.missing_descriptions:
+        message = f"{result.missing_descriptions} new listings lack descriptions"
+        log.warning(message)
+        if os.getenv("GITHUB_ACTIONS"):
+            print(f"::warning::{message}")
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+            print("\n".join(lines), file=out)
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--country", required=True, help="Country key from config.COUNTRIES")
@@ -124,13 +146,17 @@ async def main() -> None:
     configure_country(args.country)
     validate_configs()
 
-    jobs = scraper.scrape_all_terms()
-
-    if jobs.empty:
-        log.warning("No jobs found. Exiting.")
+    known = sheets.get_known_urls(sheets.get_worksheet())
+    result = scraper.scrape_all_terms(known)
+    report_searches(result)
+    if result.all_failed:
+        raise SystemExit("All LinkedIn searches failed. Check the per-term results.")
+    if result.jobs.empty:
+        log.info("No new listings from completed searches.")
         return
 
-    rows_written, rows_skipped, new_jobs = sheets.push_jobs(jobs)
+    # Recheck at write time in case the sheet changed during enrichment.
+    rows_written, rows_skipped, new_jobs = sheets.push_jobs(result.jobs)
     log.info("Written: %d  |  Skipped (dupes): %d", rows_written, rows_skipped)
 
     messages = build_messages(new_jobs, rows_written)

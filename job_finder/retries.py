@@ -1,7 +1,9 @@
 """
-retries.py — Shared tenacity retry config for the Google Sheets calls.
+retries.py — Google Sheets retry config and shared HTTP retry timing.
 """
 
+import datetime
+import email.utils
 import logging
 
 import gspread
@@ -48,3 +50,24 @@ def is_transient_api_error(exc: BaseException) -> bool:
 
 # Spread into @retry as `@retry(**RETRY_TRANSIENT)`.
 RETRY_TRANSIENT = {**RETRY, "retry": retry_if_exception(is_transient_api_error)}
+
+
+def retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+
+    clean = value.strip()
+    try:
+        return max(0.0, float(clean))
+    except ValueError:
+        pass
+
+    try:
+        retry_at = email.utils.parsedate_to_datetime(clean)
+    except (TypeError, ValueError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=datetime.UTC)
+
+    now = datetime.datetime.now(datetime.UTC)
+    return max(0.0, (retry_at - now).total_seconds())

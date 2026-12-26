@@ -4,14 +4,15 @@ scraper.py — LinkedIn scraping logic (shared by main.py and add_job.py)
 
 import logging
 import re
+import time
+from dataclasses import dataclass
 
 import pandas as pd
 from jobspy import scrape_jobs
-from jobspy.linkedin import LinkedIn
-from tenacity import retry, retry_if_exception_type
 
 from . import config
-from .retries import RETRY
+from . import linkedin_client as linkedin
+from .retries import retry_after_seconds
 
 log = logging.getLogger(__name__)
 
@@ -29,19 +30,6 @@ def _build_title_pattern(keywords: tuple[str, ...]) -> re.Pattern[str]:
 
 
 TITLE_MISMATCH_PATTERN = _build_title_pattern(config.TITLE_MISMATCH_KEYWORDS)
-
-_original_fetch_details = LinkedIn._fetch_details
-
-
-def _fetch_details_with_defaults(self: LinkedIn, job_id: str) -> dict:
-    """Work around JobSpy returning None for optional LinkedIn text fields."""
-    details = _original_fetch_details(self, job_id)
-    if details.get("job_level") is None:
-        details["job_level"] = ""
-    return details
-
-
-LinkedIn._fetch_details = _fetch_details_with_defaults
 
 
 def mark_title_mismatches(jobs: pd.DataFrame) -> pd.DataFrame:
@@ -71,7 +59,50 @@ def mark_title_mismatches(jobs: pd.DataFrame) -> pd.DataFrame:
     return marked
 
 
-@retry(**RETRY, retry=retry_if_exception_type(Exception))
+@dataclass(frozen=True)
+class SearchOutcome:
+    term: str
+    count: int
+    error: str = ""
+
+    @property
+    def status(self) -> str:
+        if self.error:
+            return "partial" if self.count else "failed"
+        return "ok" if self.count else "empty"
+
+
+@dataclass
+class ScrapeResult:
+    jobs: pd.DataFrame
+    searches: list[SearchOutcome]
+    duplicates: int
+    known: int
+    detail_requests: int = 0
+    detail_429s: int = 0
+    missing_descriptions: int = 0
+
+    @property
+    def all_failed(self) -> bool:
+        return all(search.status == "failed" for search in self.searches)
+
+    def summary(self) -> str:
+        cards = sum(search.count for search in self.searches)
+        limited = sum("429" in search.error for search in self.searches)
+        return (
+            f"LinkedIn {config.LOCATION}: cards={cards} unique={cards - self.duplicates} "
+            f"duplicates={self.duplicates} known={self.known} new={len(self.jobs)} "
+            f"detail_requests={self.detail_requests} missing_descriptions={self.missing_descriptions} "
+            f"search_429s={limited} detail_429s={self.detail_429s}"
+        )
+
+
+# JobSpy spaces pagination, but successive searches and individual details
+# are separate calls. Pause between them, including after a throttled term.
+REQUEST_GAP = 3
+RATE_LIMIT_PAUSE = 60
+
+
 def _scrape_one_term(term: str) -> pd.DataFrame:
     return scrape_jobs(
         site_name=["linkedin"],
@@ -82,65 +113,70 @@ def _scrape_one_term(term: str) -> pd.DataFrame:
         is_remote=config.REMOTE_ONLY,
         job_type=config.JOB_TYPE,
         proxies=config.PROXIES or None,
-        linkedin_fetch_description=config.FETCH_DESCRIPTION,
+        fetch_description=False,
     )
 
 
-@retry(**RETRY, retry=retry_if_exception_type(Exception))
-def _scrape_by_id(job_id: str) -> pd.DataFrame:
-    return scrape_jobs(
-        site_name=["linkedin"],
-        linkedin_job_ids=[job_id],
-        proxies=config.PROXIES or None,
-        linkedin_fetch_description=True,
-    )
-
-
-def scrape_all_terms() -> pd.DataFrame:
-    """Scrape all SEARCH_TERMS from config and return a deduped DataFrame."""
-    all_jobs: list[pd.DataFrame] = []
-
+def scrape_all_terms(known_urls: set[str]) -> ScrapeResult:
+    """Discover first. Only request details for the first occurrence of a new ID."""
+    searches = []
+    listings = {}
+    delay = 0
     for term in config.SEARCH_TERMS:
-        log.info("Scraping LinkedIn for '%s' in '%s' …", term, config.LOCATION)
+        if delay:
+            time.sleep(delay)
         try:
-            jobs = _scrape_one_term(term)
-            log.info("  → %d jobs found for '%s'.", len(jobs), term)
-            if not jobs.empty:
-                jobs["search_term"] = term
-                all_jobs.append(jobs)
-        except Exception as e:
-            log.error("  → Failed scraping '%s': %s", term, e)
+            frame = _scrape_one_term(term)
+        except Exception as exc:
+            log.exception("Search failed for %s", term)
+            outcome = SearchOutcome(term, 0, str(exc) or type(exc).__name__)
+        else:
+            # Pagination can fail after several good pages. Read metadata
+            # before merging and retain every card that did arrive.
+            error = frame.attrs.get("errors", {}).get("linkedin", "")
+            outcome = SearchOutcome(term, len(frame), error)
+            for row in frame.to_dict("records"):
+                url = linkedin.canonical_url(row["job_url"])
+                if url not in listings:
+                    listings[url] = {**row, "job_url": url, "search_term": term}
+        searches.append(outcome)
+        delay = RATE_LIMIT_PAUSE if "429" in outcome.error else REQUEST_GAP
+        log.log(
+            logging.WARNING if outcome.error else logging.INFO,
+            "Search %s: %s (%d cards) %s",
+            term, outcome.status, outcome.count, outcome.error,
+        )
 
-    if not all_jobs:
-        return pd.DataFrame()
+    known = {linkedin.canonical_url(url) for url in known_urls}
+    new = [row for url, row in listings.items() if url not in known]
+    result = ScrapeResult(
+        jobs=pd.DataFrame(),
+        searches=searches,
+        duplicates=sum(s.count for s in searches) - len(listings),
+        known=len(listings) - len(new),
+    )
+    if new and config.FETCH_DESCRIPTION:
+        with linkedin.detail_client() as client:
+            for row in new:
+                time.sleep(delay)
+                delay = REQUEST_GAP
+                result.detail_requests += 1
+                try:
+                    row.update(linkedin.fetch_details(client, row["job_url"]))
+                except linkedin.DetailError as exc:
+                    log.warning("Detail unavailable for %s: %s", row["job_url"], exc)
+                    if exc.status == 429:
+                        result.detail_429s += 1
+                        delay = max(RATE_LIMIT_PAUSE, retry_after_seconds(exc.retry_after) or 0)
+                if not row.get("description"):
+                    result.missing_descriptions += 1
 
-    combined = pd.concat(all_jobs, ignore_index=True)
-    before = len(combined)
-    combined = combined.drop_duplicates(subset=["job_url"], keep="first")
-    dupes = before - len(combined)
-    if dupes:
-        log.info("Dropped %d cross-term duplicate(s).", dupes)
-
-    combined = mark_title_mismatches(combined)
-    log.info("Total unique jobs scraped: %d.", len(combined))
-    return combined
+    result.jobs = mark_title_mismatches(pd.DataFrame(new))
+    return result
 
 
 def scrape_single_url(url: str) -> pd.Series:
-    """Fetch a single job by its LinkedIn URL. Returns a Series."""
-    job_id = _extract_job_id(url)
-    log.info("Fetching job ID %s …", job_id)
-    jobs = _scrape_by_id(job_id)
-    if jobs.empty:
-        raise RuntimeError(f"No job data returned for URL: {url}")
-    return mark_title_mismatches(jobs).iloc[0]
-
-
-def _extract_job_id(url: str) -> str:
-    """Pull the numeric job ID out of a LinkedIn job URL."""
-    parts = url.rstrip("/").split("/")
-    for part in reversed(parts):
-        clean = part.split("?")[0]
-        if clean.isdigit():
-            return clean
-    raise ValueError(f"Could not extract job ID from URL: {url}")
+    """Fetch one specific posting without running a keyword search."""
+    with linkedin.detail_client() as client:
+        job = linkedin.fetch_details(client, url, manual=True)
+    return mark_title_mismatches(pd.DataFrame([job])).iloc[0]

@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import datetime
-import email.utils
 import hashlib
 import html
 import json
@@ -39,6 +37,7 @@ from gspread.utils import rowcol_to_a1
 
 from . import config
 from . import sheets
+from .retries import retry_after_seconds
 
 logging.basicConfig(
     level=logging.INFO,
@@ -198,27 +197,6 @@ def _url_host(url: str) -> str:
     return "linkedin.com" if host.endswith(".linkedin.com") else host
 
 
-def _retry_after_seconds(value: str | None) -> float | None:
-    if not value:
-        return None
-
-    clean = value.strip()
-    try:
-        return max(0.0, float(clean))
-    except ValueError:
-        pass
-
-    try:
-        retry_at = email.utils.parsedate_to_datetime(clean)
-    except (TypeError, ValueError):
-        return None
-    if retry_at.tzinfo is None:
-        retry_at = retry_at.replace(tzinfo=datetime.UTC)
-
-    now = datetime.datetime.now(datetime.UTC)
-    return max(0.0, (retry_at - now).total_seconds())
-
-
 MAX_HOST_LIMITS = 3
 MAX_WAIT_BUDGET = 1800
 
@@ -309,7 +287,7 @@ def check_job_url(
                 body = ""
             availability = _classify_response(error.code, error.url, body, url)
             if error.code == 429:
-                wait = _retry_after_seconds((error.headers or {}).get("Retry-After"))
+                wait = retry_after_seconds((error.headers or {}).get("Retry-After"))
                 return Availability("unknown", "HTTP 429", True, wait)
         except urllib.error.URLError as error:
             availability = Availability("unknown", f"request failed: {error.reason}")

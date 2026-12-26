@@ -35,9 +35,26 @@ python3 -m venv .venv && source .venv/bin/activate && python -m pip install -r r
 ```
 
 Copy `.env.example` to `.env` and fill it in; every runtime setting is documented
-there. `SEARCH_TERMS` and `PROXIES` are comma-separated lists, and `JOB_TYPE=`
-passes no job type filter. Countries and their sheet tabs are defined in
-`job_finder/config.py`.
+there. `SEARCH_TERMS` and `PROXIES` are comma-separated lists. JobSpy 1.5.0
+ignores `JOB_TYPE` and `REMOTE_ONLY` for LinkedIn. Countries and their sheet
+tabs are defined in `job_finder/config.py`.
+
+### LinkedIn discovery
+
+JobSpy 1.5.0 collects search cards without descriptions. Before requesting
+details the scraper combines all terms by LinkedIn posting ID, then removes
+postings already in the country's live or archived tab. Each remaining job
+gets one detail lookup unless `FETCH_DESCRIPTION=false`. The manual URL command
+uses the same detail parser. The adapter in `job_finder/linkedin_client.py`
+uses JobSpy's private LinkedIn parser, so run the parser tests before upgrading.
+
+The Actions summary shows how many cards were duplicates, already known, new,
+or missing descriptions. Each term is reported as successful, genuinely empty,
+partial (some pages failed), or failed. Partial results are kept. If all terms
+fail, the scrape exits with an error. When a detail request fails, the listing
+is still saved and the workflow warns about missing descriptions. Searches and
+detail lookups are spaced three seconds apart, with a minute after HTTP 429 or
+longer if the detail response specifies a longer Retry-After.
 
 ### Google Sheets
 
